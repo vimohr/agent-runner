@@ -189,8 +189,10 @@ class AgentRunTests(unittest.TestCase):
 
             with patch.dict(cli.os.environ, {}, clear=True), \
                     patch.object(cli.shutil, "which", side_effect=which), \
+                    patch.object(cli.Path, "is_file", return_value=False), \
                     patch.object(cli.subprocess, "run") as run:
                 run.return_value.returncode = 0
+                run.return_value.stderr = b""
                 cli.check_email_delivery()
                 cli.send_completion_email("reader@example.com", folder)
 
@@ -203,6 +205,33 @@ class AgentRunTests(unittest.TestCase):
                 b"the external reviewer accepted it.",
                 run.call_args.kwargs["input"],
             )
+
+    def test_standard_sendmail_is_preferred_over_mail_command(self):
+        def which(command):
+            return "/usr/bin/mail" if command == "mail" else None
+
+        with patch.dict(cli.os.environ, {}, clear=True), \
+                patch.object(cli.shutil, "which", side_effect=which), \
+                patch.object(cli.Path, "is_file", return_value=True):
+            self.assertEqual(
+                cli.local_mail_transport(), ("sendmail", "/usr/sbin/sendmail"),
+            )
+
+    def test_mail_command_error_on_stderr_is_reported_despite_exit_zero(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+
+            def which(command):
+                return "/usr/bin/mail" if command == "mail" else None
+
+            with patch.dict(cli.os.environ, {}, clear=True), \
+                    patch.object(cli.shutil, "which", side_effect=which), \
+                    patch.object(cli.Path, "is_file", return_value=False), \
+                    patch.object(cli.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                run.return_value.stderr = b"mail: /tmp/mail.Rs: No space left on device"
+                with self.assertRaisesRegex(RuntimeError, "No space left on device"):
+                    cli.send_completion_email("reader@example.com", folder)
 
     def test_completion_email_uses_smtp_without_sendmail(self):
         with tempfile.TemporaryDirectory() as temporary:

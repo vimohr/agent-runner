@@ -82,19 +82,101 @@ Each decision is the final line of the corresponding report, for example
 The default commands start fresh conversations. The brief, research record,
 artifacts, draft, and current feedback carry context across turns.
 
+Each turn gets a private scratch directory under `.agent-run/tmp/`, exported as
+`TMPDIR`, `TMP`, and `TEMP`, and the prompt asks the agent to use it instead of
+`/tmp`. The directory is deleted when the turn ends, so long runs do not fill a
+shared `/tmp` partition.
+
+### Run on a cluster from your machine
+
+Keep the task and settings in a local folder and let `agent-run` start the
+run on the cluster:
+
+```sh
+agent-run init ~/agent-runs/project --ssh=99problems \
+    --remote-folder=/scratch/you/project --email="you@example.com"
+agent-run ~/agent-runs/project
+# later: revise the brief or agents while the job runs
+agent-run update ~/agent-runs/project
+```
+
+`init` creates an `agent-run.json` with the standard agents and prompts plus a
+`remote` section, then opens `TASK.md` and `agent-run.json` in your editor. It
+never overwrites existing files. The
+section accepts `ssh` and `folder` (both required) and the optional settings
+`email`, `paper`, `status_gist`, `status_log_tail`, `timeout`, `heartbeat`,
+and `verbose`, which match the command-line options of the same name.
+Options given on the command line take precedence.
+
+Each launch creates the remote folder if needed and uploads `TASK.md` and
+`agent-run.json`, so edits to the brief or the agents apply when you resume.
+The uploaded configuration omits the `remote` section. Other files in the
+local folder, such as data or a starting `paper.pdf`, are uploaded only until
+the runner has first started in the remote folder, so they never overwrite
+later work by the agents. `.agent-run`, `.git`, `.venv`, `__pycache__`, and
+`.DS_Store` are skipped. To run such a folder locally instead, remove its
+`remote` section.
+
+You can also name the host and remote folder directly, without a local folder:
+
+```sh
+agent-run --ssh=99problems --folder=/scratch/you/project --email="you@example.com"
+```
+
+The command connects to the host, changes to the folder, and runs `agent-run .`
+with the remaining options inside a `screen` session named after the folder
+(here `project`). It then attaches you to that session; detach with Ctrl-A D and
+the run continues. Rerun the same command to resume after an error or to
+reattach. If a runner is already active in the folder, the command only
+attaches. Otherwise it starts the runner in a new window of the existing
+session, or in a new session. A leading `~/` in `--folder` refers to the remote
+home directory. `agent-run` must be installed on the remote host.
+
+With an authenticated [GitHub CLI](https://cli.github.com/) on your machine,
+the command also sets up the status feed described under
+[Progress dashboard](#progress-dashboard). It reuses the secret Gist described
+`agent-run status: HOST:/absolute/folder`, or creates one, and passes its ID
+to the remote runner. It sends your `gh` token over the SSH connection's
+standard input to `~/.config/agent-run/gist-token` (mode 600) on the host,
+where the runner reads it to update the Gist. This token carries all scopes of
+your `gh` login, and agents on the host run as your user and can read it. To
+use a narrower token instead, store a gist-only token in that file yourself and
+pass `--status-gist GIST_ID` from a machine without `gh`. An explicit
+`--status-gist` keeps an existing dashboard link; the token is still forwarded
+when `gh` is available. Set
+`AGENT_RUN_DASHBOARD_URL` to your hosted dashboard to print a direct link.
+
 After an interruption, rerun the same command. The runner saves the pending
 mode, round, pending turn and selected PDF path in `.agent-run/workflow.json`.
 Resume with the same mode. An interrupted turn
 runs again and can use any work already on disk. Acceptance clears the
 checkpoint, so a later invocation starts a new run.
 
-On the first run for a marked project, `agent-run` creates an `agent-run.json`
-file containing the standard researcher, supervisor, and reviewer commands and prompts.
-It prints the file location and asks whether to continue with the standard
-settings.
-Answer `yes` to run immediately, or `no` (the default) to stop before any Git
-or agent commands run so you can edit the file. Later runs preserve and reuse
-your configuration without asking again.
+If the folder has no task brief (and, with `--paper`, no manuscript),
+`agent-run` opens your terminal editor (`$VISUAL`, `$EDITOR`, `nano`, or `vi`)
+to write `TASK.md`. Saving a non-empty brief starts the run; an empty file
+stops with an error. On the first run for a project, `agent-run` likewise opens
+the standard researcher, supervisor, and reviewer commands and prompts in the
+editor and saves them as `agent-run.json` once they are valid; an invalid file
+is reopened with the error. Without an interactive terminal, the runner reports
+the missing brief instead, and for a new `agent-run.json` it creates the
+standard file and asks whether to continue with it. Later runs reuse your
+configuration without asking again.
+
+The runner rereads `agent-run.json` before every agent turn, so edited agents,
+prompts, or journal apply from the next turn without a restart. If the edited
+file is invalid, the runner keeps the previous settings and prints a warning.
+Agents read the brief at the start of each turn, so edits to `TASK.md` also
+apply from the next turn.
+
+To revise both files in the editor, one after the other:
+
+```sh
+agent-run update path/to/project
+```
+
+For a local project folder with a `remote` section, `update` also uploads both
+files to the cluster, where the running job picks them up at its next turn.
 
 The configured command is run directly, and its configured prompt is appended
 as the final argument. Prompts can be a string or an array of lines. Arrays
@@ -206,14 +288,17 @@ agent-run --heartbeat 10 --timeout 3600 path/to/project
 Open `.agent-run/dashboard.html` in your browser during a run. This standalone
 file reloads every 15 seconds. It shows the mode, phase, agent, round, last
 update, and the last 20 events from the current invocation. Long-running turns
-refresh the last-update timestamp on each runner heartbeat. A hard shutdown
-can leave the last recorded state on screen, so check its timestamp.
+refresh the last-update timestamp on each runner heartbeat. If a running job
+goes ten minutes without an update, the dashboard shows **Updates overdue**.
+For heartbeat intervals longer than five minutes, it waits for twice the
+configured interval. A fresh update restores the reported status.
 
 ### Monitor a remote run on GitHub Pages
 
 1. Copy `src/agent_runner/index.html` to the publishing folder of your chosen
    GitHub Pages repository, for example as `agent-monitor/index.html` on your
-   personal site. Publish that file once. GitHub Pages supports free hosting
+   personal site. If you already host the dashboard, replace your published
+   copy when updating it. GitHub Pages supports free hosting
    from public repositories. [GitHub Pages setup](https://docs.github.com/en/pages/getting-started-with-github-pages/creating-a-github-pages-site)
 2. In your browser, [create a Gist](https://gist.github.com/) with a file named
    `status.json` containing `{}`. Copy the ID at the end of its URL. Use a
@@ -225,6 +310,8 @@ can leave the last recorded state on screen, so check its timestamp.
    prompt with the commands below. The runner updates the Gist over HTTPS
    using Python's standard library. If you already use an authenticated
    GitHub CLI, the runner can use `gh` when the token variable is unset.
+   Without the variable, the runner also reads a token from
+   `~/.config/agent-run/gist-token`, which `agent-run --ssh` writes.
    [GitHub Gist permissions](https://docs.github.com/en/rest/gists/gists#update-a-gist)
 
    ```bash
@@ -241,9 +328,20 @@ can leave the last recorded state on screen, so check its timestamp.
 The full dashboard and the compact widget identify each project by its folder
 name. The runner includes the folder's basename in each status update.
 
-The shared feed contains mode, phase, role, round, status, and timestamps.
-Anyone with the Gist link can read those fields. A failed Gist update prints
-a warning and the local dashboard continues recording the run.
+To show the latest ten lines of `.agent-run/agent-run.log` from this
+invocation, include `--status-log-tail` when starting or resuming the runner.
+
+```sh
+agent-run . --status-gist GIST_ID --status-log-tail
+```
+
+The flag adds the excerpt to each dashboard update and clips long lines to
+their last 999 characters with a leading ellipsis. Anyone with the Gist link
+can read the published lines, including command details and agent output, in
+the Gist and its revision history. The default feed contains only progress
+metadata. If the runner or host is killed, the page keeps the last published
+excerpt. Check the local log for any later lines. If publishing fails, the
+runner prints a warning and continues updating the local dashboard.
 
 ## Email notifications
 
@@ -261,8 +359,11 @@ with Ctrl-C also sends a failure email. The runner checks mail delivery before
 starting the loop; it cannot notify if the process or host is forcibly killed
 or mail delivery itself is unavailable.
 
-If the cluster provides `mail` or `mailx`, `agent-run` uses it automatically
-when `sendmail` is unavailable. No SMTP settings are needed. You can check
+`agent-run` uses `sendmail` when it is on `PATH` or at `/usr/sbin/sendmail`,
+and otherwise falls back to `mail` or `mailx`. Some `mail` implementations exit
+successfully even when they could not queue the message, for example when
+`/tmp` is full; the runner therefore treats any error output from them as a
+failed delivery. No SMTP settings are needed. You can check
 delivery from the same shell where the job runs:
 
 ```sh

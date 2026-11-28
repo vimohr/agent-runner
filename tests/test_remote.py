@@ -1,0 +1,191 @@
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from agent_runner import cli, dashboard, remote
+
+
+class SessionNameTests(unittest.TestCase):
+    def test_session_is_named_after_project_folder(self):
+        self.assertEqual(
+            remote.session_name("/scratch/vimohr/Hubbard_Holstein_new/"),
+            "Hubbard_Holstein_new",
+        )
+        self.assertEqual(remote.session_name("~/my project"), "my_project")
+        with self.assertRaises(RuntimeError):
+            remote.session_name("/")
+
+
+class RunnerArgumentTests(unittest.TestCase):
+    def test_every_runner_option_is_forwarded(self):
+        args = cli.build_parser().parse_args([
+            "--folder", "project", "--ssh", "cluster", "--paper",
+            "--status-log-tail", "--email=reader@example.com",
+            "--timeout", "3600", "--heartbeat", "10", "--verbose",
+        ])
+        self.assertEqual(cli.runner_arguments(args), [
+            "--paper", "--status-log-tail", "--email=reader@example.com",
+            "--timeout", "3600", "--heartbeat", "10", "--verbose",
+        ])
+        # New options must be forwarded or listed here deliberately.
+        local_only = {"help", "version", "folder", "folder_option", "ssh", "status_gist"}
+        forwarded = {"paper", "status_log_tail", "email", "timeout", "heartbeat", "verbose"}
+        dests = {action.dest for action in cli.build_parser()._actions}
+        self.assertEqual(dests - local_only, forwarded)
+
+    def test_defaults_forward_nothing(self):
+        args = cli.build_parser().parse_args(["project"])
+        self.assertEqual(cli.runner_arguments(args), [])
+
+    def test_ssh_dispatches_to_remote_launch(self):
+        with patch.object(cli.remote, "launch", return_value=0) as launch:
+            self.assertEqual(
+                cli.main(["--ssh=cluster", "--folder=/scratch/project", "--paper"]), 0,
+            )
+        launch.assert_called_once_with(
+            "cluster", "/scratch/project", ["--paper"],
+            status_gist=None, local_project=None,
+        )
+
+    def test_folder_must_be_given_exactly_once(self):
+        for argv in (["--ssh=cluster"], ["a", "--folder=b"]):
+            with self.subTest(argv=argv), patch("sys.stderr", new_callable=io.StringIO), \
+                    self.assertRaises(SystemExit) as error:
+                cli.main(argv)
+            self.assertEqual(error.exception.code, 2)
+
+
+class StatusGistTests(unittest.TestCase):
+    def test_existing_gist_for_folder_is_reused(self):
+        listing = "\n".join(json.dumps(gist) for gist in (
+            {"id": "aaa111", "description": "notes"},
+            {"id": "bbb222", "description": "agent-run status: cluster:/scratch/project"},
+        ))
+        with patch.object(remote, "_gh", return_value=listing) as gh:
+            self.assertEqual(remote.ensure_status_gist("cluster", "/scratch/project"), "bbb222")
+        self.assertEqual(gh.call_count, 1)
+
+    def test_missing_gist_is_created_secret(self):
+        with patch.object(remote, "_gh", side_effect=["", "https://gist.github.com/user/ccc333"]) as gh:
+            self.assertEqual(remote.ensure_status_gist("cluster", "/scratch/project"), "ccc333")
+        create = gh.call_args.args
+        self.assertEqual(create[:2], ("gist", "create"))
+        self.assertNotIn("--public", create)
+        self.assertIn("agent-run status: cluster:/scratch/project", create)
+
+    def test_token_file_is_used_when_environment_is_unset(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            token = home / dashboard.GIST_TOKEN_PATH
+            token.parent.mkdir(parents=True)
+            token.write_text("file-token\n")
+            with patch.dict(os.environ, {}, clear=True), \
+                    patch.object(dashboard.Path, "home", return_value=home):
+                self.assertEqual(dashboard.gist_token(), "file-token")
+            with patch.dict(os.environ, {dashboard.GIST_TOKEN_ENV: "env-token"}):
+                self.assertEqual(dashboard.gist_token(), "env-token")
+
+
+class LaunchTests(unittest.TestCase):
+    def test_token_goes_over_stdin_and_runner_starts_in_screen(self):
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append((command, kwargs))
+            result = subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
+            if "-t" not in command:
+                result.stdout = b"Last login banner\nexisting\n/scratch/vimohr/project\n"
+            return result
+
+        with patch.object(remote.shutil, "which", return_value="/usr/bin/gh"), \
+                patch.object(remote, "_gh", return_value="secret-token"), \
+                patch.object(remote, "ensure_status_gist", return_value="abc123") as gist, \
+                patch.object(remote.subprocess, "run", side_effect=run), \
+                patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            self.assertEqual(remote.launch("cluster", "~/project", ["--paper"], status_gist=None), 0)
+
+        gist.assert_called_once_with("cluster", "/scratch/vimohr/project")
+        (resolve, resolve_options), (attach, _) = calls
+        self.assertEqual(resolve[:2], ["ssh", "cluster"])
+        self.assertEqual(resolve_options["input"], b"secret-token\n")
+        self.assertEqual(attach[:3], ["ssh", "-t", "cluster"])
+        for command, _ in calls:
+            self.assertNotIn("secret-token", " ".join(command))
+        self.assertIn("agent-run . --paper --status-gist abc123", attach[-1])
+        self.assertIn("project", attach[-1])
+        self.assertIn("https://gist.github.com/abc123", stdout.getvalue())
+
+    def test_explicit_gist_is_used_without_creating_one(self):
+        def run(command, **kwargs):
+            return subprocess.CompletedProcess(
+                command, 0, stdout=b"existing\n/srv/project\n", stderr=b"",
+            )
+
+        for gh_path, token in (("/usr/bin/gh", b"secret-token\n"), (None, None)):
+            with self.subTest(gh=gh_path), \
+                    patch.object(remote.shutil, "which", return_value=gh_path), \
+                    patch.object(remote, "_gh", return_value="secret-token"), \
+                    patch.object(remote, "ensure_status_gist") as gist, \
+                    patch.object(remote.subprocess, "run", side_effect=run) as ssh, \
+                    patch("sys.stdout", new_callable=io.StringIO):
+                remote.launch("cluster", "/srv/project", [], status_gist="def456")
+            gist.assert_not_called()
+            self.assertEqual(ssh.call_args_list[0].kwargs["input"], token)
+            self.assertIn("--status-gist def456", ssh.call_args.args[0][-1])
+
+    def test_missing_remote_folder_is_reported(self):
+        def run(command, **kwargs):
+            return subprocess.CompletedProcess(command, 3, stdout=b"", stderr=b"")
+
+        with patch.object(remote.shutil, "which", return_value=None), \
+                patch.object(remote.subprocess, "run", side_effect=run), \
+                self.assertRaisesRegex(RuntimeError, "no folder /missing on cluster"):
+            remote.launch("cluster", "/missing", [], status_gist="def456")
+
+
+class ResolveScriptTests(unittest.TestCase):
+    def run_script(self, home, folder, token_path="", token=None, create=""):
+        bin_directory = home / "bin"
+        bin_directory.mkdir(exist_ok=True)
+        fake = bin_directory / "agent-run"
+        fake.write_text("#!/bin/sh\n")
+        fake.chmod(0o755)
+        environment = {"HOME": str(home), "PATH": f"{bin_directory}:/usr/bin:/bin"}
+        return subprocess.run(
+            ["bash", "-c", remote.RESOLVE_FOLDER, "test", folder, token_path, create],
+            input=token, text=True, capture_output=True, env=environment,
+        )
+
+    def test_tilde_folder_resolves_and_token_is_private(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            (home / "project").mkdir()
+            result = self.run_script(home, "~/project", dashboard.GIST_TOKEN_PATH, "tok\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.split(), ["new", str(home / "project")])
+            token = home / dashboard.GIST_TOKEN_PATH
+            self.assertEqual(token.read_text(), "tok\n")
+            self.assertEqual(token.stat().st_mode & 0o777, 0o600)
+
+    def test_missing_folder_exits_with_code_three(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            result = self.run_script(Path(temporary), "/does/not/exist")
+            self.assertEqual(result.returncode, 3)
+
+    def test_create_makes_missing_folder_and_reports_used_folder(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            result = self.run_script(home, "~/a/b", create="create")
+            self.assertEqual(result.stdout.split(), ["new", str(home / "a/b")])
+            (home / "a/b/.agent-run").mkdir()
+            result = self.run_script(home, "~/a/b", create="create")
+            self.assertEqual(result.stdout.split(), ["existing", str(home / "a/b")])
+
+
+if __name__ == "__main__":
+    unittest.main()

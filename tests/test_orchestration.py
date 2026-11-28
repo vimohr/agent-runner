@@ -32,7 +32,13 @@ class ReviewLoopTests(unittest.TestCase):
                 settings[role] = [sys.executable, str(agent), role]
             config.write_text(json.dumps(settings))
 
-            self.assertEqual(cli.main([temporary]), 1)
+            with patch.dict(os.environ, {"AGENT_RUN_GIST_TOKEN": "test-gist-token"}), \
+                    patch("agent_runner.dashboard.publish_gist") as publish:
+                self.assertEqual(cli.main([temporary, "--status-gist", "abc123", "--status-log-tail"]), 1)
+                failed = json.loads(publish.call_args.args[1])
+                self.assertEqual(failed["events"][-1]["status"], "Stopped")
+                self.assertIn("[stderr] writer stopped before creating PDF", failed["log_tail"])
+                self.assertTrue(failed["log_tail"][-1].startswith("=== exit 1"))
             self.assertFalse((root / "paper.pdf").exists())
             state = root / ".agent-run/workflow.json"
             self.assertEqual(json.loads(state.read_text())["step"], "write")
@@ -43,7 +49,10 @@ class ReviewLoopTests(unittest.TestCase):
             with patch.dict(os.environ, {"AGENT_RUN_GIST_TOKEN": "test-gist-token"}), \
                     patch.object(cli.shutil, "which", return_value=None), \
                     patch("agent_runner.dashboard.urlopen") as send:
-                self.assertEqual(cli.main([temporary, "--status-gist", "abc123"]), 0)
+                self.assertEqual(cli.main([temporary, "--status-gist", "abc123", "--status-log-tail"]), 0)
+            first_request = send.call_args_list[0].args[0]
+            first_snapshot = json.loads(first_request.data)["files"]["status.json"]["content"]
+            self.assertEqual(json.loads(first_snapshot)["log_tail"], [])
             request = send.call_args.args[0]
             self.assertEqual(request.full_url, "https://api.github.com/gists/abc123")
             self.assertEqual(request.get_method(), "PATCH")
@@ -51,9 +60,12 @@ class ReviewLoopTests(unittest.TestCase):
             snapshot = json.loads(request.data)["files"]["status.json"]["content"]
             self.assertEqual(json.loads(snapshot)["project_name"], root.name)
             self.assertEqual(json.loads(snapshot)["events"][-1]["status"], "Accepted")
+            log_lines = (root / ".agent-run/agent-run.log").read_text().splitlines()
+            self.assertEqual(json.loads(snapshot)["log_tail"], log_lines[-10:])
             self.assertNotIn("test-gist-token", snapshot)
             self.assertFalse(state.exists())
             self.assertIn('"status": "Accepted"', (root / ".agent-run/dashboard.html").read_text())
+            self.assertEqual(list((root / ".agent-run/tmp").iterdir()), [])
             self.assertEqual((root / ".agent-run/turns").read_text().splitlines(), [
                 "investigation researcher", "investigation supervisor",
                 "investigation researcher", "investigation supervisor",
@@ -196,6 +208,7 @@ class ReviewLoopTests(unittest.TestCase):
             dashboard = RunDashboard(folder, "paper", "abc123")
             with patch.dict(os.environ, {"AGENT_RUN_GIST_TOKEN": ""}), \
                     patch("agent_runner.dashboard.subprocess.run") as gh:
+                dashboard.record_log("private log output")
                 dashboard.update("write", 4, "Running")
                 dashboard.heartbeat()
                 self.assertEqual(gh.call_count, 1)
@@ -203,7 +216,7 @@ class ReviewLoopTests(unittest.TestCase):
                 self.assertIn("gists/abc123", command)
                 payload = json.loads(gh.call_args.kwargs["input"])
                 snapshot = json.loads(payload["files"]["status.json"]["content"])
-                self.assertEqual(set(snapshot), {"project_name", "mode", "events", "updated"})
+                self.assertEqual(set(snapshot), {"project_name", "mode", "events", "updated", "heartbeat_seconds"})
                 self.assertEqual(snapshot["project_name"], project.name)
                 self.assertNotIn(str(project.parent), payload["files"]["status.json"]["content"])
                 event, = snapshot["events"]
@@ -213,6 +226,24 @@ class ReviewLoopTests(unittest.TestCase):
                 gh.side_effect = subprocess.TimeoutExpired(command, 10)
                 dashboard.update("review", 5, "Accepted")
             self.assertIn('"status": "Accepted"', dashboard.path.read_text())
+
+    def test_log_excerpt_is_bounded_and_safe_to_embed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            dashboard = RunDashboard(Path(temporary), "paper", "abc123", status_log_tail=True)
+            with patch("agent_runner.dashboard.publish_gist") as publish:
+                dashboard.update("write", 1, "Running")
+                for index in range(12):
+                    dashboard.record_log(f"[stdout] line {index}\n")
+                dashboard.record_log("[stderr] " + "x" * 10_000 + "</script>\n")
+                with patch("agent_runner.dashboard.time.monotonic", return_value=dashboard.last_publish + 300):
+                    dashboard.heartbeat()
+                remote_tail = json.loads(publish.call_args.args[1])["log_tail"]
+                self.assertEqual(len(remote_tail), 10)
+                self.assertEqual(remote_tail[0], "[stdout] line 3")
+                self.assertEqual(len(remote_tail[-1]), 1000)
+                self.assertTrue(remote_tail[-1].endswith("</script>"))
+                embedded = dashboard.path.read_text().split('id="snapshot">', 1)[1].split("</script>", 1)[0]
+                self.assertEqual(json.loads(embedded)["log_tail"], remote_tail)
 
     def test_researcher_reads_both_reports_with_supervisor_priority(self):
         with tempfile.TemporaryDirectory() as temporary:

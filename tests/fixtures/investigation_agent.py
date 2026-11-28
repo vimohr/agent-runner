@@ -8,6 +8,10 @@ import sys
 role, prompt = sys.argv[1:]
 assert "AGENT_RUN_GIST_TOKEN" not in os.environ
 assert "On every turn, conduct your own thorough literature search" in prompt
+assert "under $TMPDIR, not /tmp" in prompt
+scratch = Path(os.environ["TMPDIR"])
+assert scratch.is_dir() and scratch.parent == Path(".agent-run/tmp").resolve()
+(scratch / "intermediate.dat").write_text("scratch")
 log = Path(".agent-run/turns")
 history = log.read_text().splitlines() if log.exists() else []
 feedback = Path("feedback.md")
@@ -44,6 +48,7 @@ else:
         if "interrupted writer" not in history:
             with log.open("a") as stream:
                 stream.write("interrupted writer\n")
+            print("writer stopped before creating PDF", file=sys.stderr)
             sys.exit(1)
         Path("paper.tex").write_text("Both routes were checked.")
         pdf.write_bytes(b"%PDF-1.4\n" + b"x" * 1000)

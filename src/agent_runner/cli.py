@@ -15,14 +15,14 @@ import subprocess
 import sys
 from typing import Optional, Sequence
 
-from . import orchestrator
+from . import editing, orchestrator, project, remote
 from .config import (
     ConfigurationError,
     ensure_agent_config,
     load_agent_commands,
     setup_message,
 )
-from .dashboard import GIST_TOKEN_ENV
+from .dashboard import GIST_TOKEN_ENV, GIST_TOKEN_PATH, LOG_TAIL_LINES, gist_token
 from .documents import find_existing_pdf, find_task
 
 
@@ -81,16 +81,18 @@ def smtp_settings() -> Optional[tuple[str, int, str, str, Optional[str], Optiona
 
 
 def local_mail_transport() -> tuple[str, str]:
+    # Prefer sendmail even when /usr/sbin is not on PATH: bsd-mailx spools
+    # through /tmp and can exit 0 without sending when /tmp is full.
     sendmail = shutil.which("sendmail")
     if sendmail:
         return "sendmail", sendmail
+    standard_path = Path("/usr/sbin/sendmail")
+    if standard_path.is_file():
+        return "sendmail", str(standard_path)
     for command in ("mail", "mailx"):
         path = shutil.which(command)
         if path:
             return command, path
-    standard_path = Path("/usr/sbin/sendmail")
-    if standard_path.is_file():
-        return "sendmail", str(standard_path)
     raise RuntimeError(
         "cannot send notification email: configure AGENT_RUN_SMTP_HOST "
         "or install sendmail, mail, or mailx"
@@ -170,8 +172,9 @@ def send_notification_email(
         )
     except subprocess.TimeoutExpired as error:
         raise RuntimeError("notification email timed out after 30 seconds") from error
-    if result.returncode != 0:
-        detail = result.stderr.decode(errors="replace").strip()
+    detail = result.stderr.decode(errors="replace").strip()
+    # mail/mailx report some delivery failures only on stderr.
+    if result.returncode != 0 or (transport != "sendmail" and detail):
         raise RuntimeError(
             f"notification email failed ({transport} exit {result.returncode})"
             + (f": {detail}" if detail else "")
@@ -222,7 +225,14 @@ def build_parser() -> argparse.ArgumentParser:
         prog="agent-run",
         description="Run the agent orchestrator for a marked project folder.",
     )
-    parser.add_argument("folder", type=Path)
+    parser.add_argument("folder", nargs="?", help="project folder (or use --folder)")
+    parser.add_argument("--folder", dest="folder_option", metavar="PATH",
+                        help="project folder; with --ssh, a path on the remote host")
+    parser.add_argument(
+        "--ssh", metavar="HOST",
+        help="run on HOST in a screen session named after the folder and attach to it; "
+             "creates a status Gist with gh unless --status-gist is given",
+    )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--paper", "--paper=true", action="store_true",
                        help="start with the manuscript and skip the investigation")
@@ -231,6 +241,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.set_defaults(paper=False)
     parser.add_argument("--status-gist", metavar="ID",
                         help=f"publish progress metadata using {GIST_TOKEN_ENV} or gh")
+    parser.add_argument(
+        "--status-log-tail", action="store_true",
+        help=f"include the last {LOG_TAIL_LINES} log lines in the dashboard "
+             "(also visible to anyone with the status Gist link)",
+    )
     parser.add_argument(
         "--email", type=email_address, metavar="ADDRESS",
         help="email ADDRESS when the loop ends in acceptance or stops with an error",
@@ -260,6 +275,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def runner_arguments(args: argparse.Namespace) -> list[str]:
+    """Rebuild the runner options, except the status Gist, for a remote ``agent-run``."""
+    arguments = ["--paper"] if args.paper else []
+    if args.status_log_tail:
+        arguments.append("--status-log-tail")
+    if args.email:
+        arguments.append(f"--email={args.email}")
+    if args.timeout is not None:
+        arguments += ["--timeout", f"{args.timeout:g}"]
+    if args.heartbeat != 30.0:
+        arguments += ["--heartbeat", f"{args.heartbeat:g}"]
+    if args.verbose:
+        arguments.append("--verbose")
+    return arguments
+
+
 def confirm_default_config(config_path: Path) -> bool:
     question = (
         f"You should review and modify {config_path}. "
@@ -278,34 +309,193 @@ def confirm_default_config(config_path: Path) -> bool:
         print("Please answer yes or no.")
 
 
+def build_init_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agent-run init",
+        description="Create a local project folder for a run on a remote host.",
+    )
+    parser.add_argument("folder", type=Path, help="local folder to create")
+    parser.add_argument("--ssh", default="", metavar="HOST", help="SSH host for the run")
+    parser.add_argument("--remote-folder", default="", metavar="PATH",
+                        help="project folder on the remote host")
+    parser.add_argument("--email", type=email_address, default="", metavar="ADDRESS",
+                        help="notification address")
+    return parser
+
+
+def validate_project(folder: Path) -> None:
+    load_agent_commands(folder)
+    project.remote_settings(folder)
+
+
+def edit_project(folder: Path) -> None:
+    """Walk through the task brief, then the agent and run settings."""
+    print("Opening TASK.md in your editor.")
+    editing.edit_task(folder)
+    print(f"Opening {project.CONFIG_FILENAME} in your editor.")
+    editing.edit_config(folder, validate=validate_project)
+
+
+def init_main(argv: Sequence[str]) -> int:
+    args = build_init_parser().parse_args(argv)
+    folder = args.folder.expanduser()
+    try:
+        created = project.init_project(
+            folder, ssh=args.ssh, remote_folder=args.remote_folder, email=args.email,
+        )
+    except ConfigurationError as error:
+        print(f"agent-run: {error}", file=sys.stderr)
+        return 2
+    for name in created:
+        print(f"Created {folder / name}")
+    if not created:
+        print(f"{folder} is already set up.")
+    if editing.interactive():
+        try:
+            edit_project(folder)
+        except editing.EditCancelled as error:
+            print(f"agent-run: {error}", file=sys.stderr)
+    print(f"Start or resume with: agent-run {folder}")
+    print(f"Revise the task or agents later with: agent-run update {folder}")
+    return 0
+
+
+def update_main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="agent-run update",
+        description="Revise the task brief and agent settings; a running runner "
+                    "applies them from its next agent turn.",
+    )
+    parser.add_argument("folder", type=Path, help="local project folder")
+    args = parser.parse_args(argv)
+    folder = args.folder.expanduser()
+    if not folder.is_dir():
+        parser.error(f"not a directory: {folder}")
+    if not editing.interactive():
+        parser.error("update needs an interactive terminal")
+    try:
+        edit_project(folder)
+        settings = project.remote_settings(folder)
+        if settings is not None:
+            host, remote_folder = settings["ssh"], settings["folder"]
+            if remote.push_specs(host, remote_folder, folder):
+                print(f"Uploaded the task and agent settings to {host}:{remote_folder}.")
+            else:
+                print(f"{host}:{remote_folder} does not exist yet; "
+                      f"the files are uploaded on the next launch.")
+    except editing.EditCancelled as error:
+        print(f"agent-run: {error}", file=sys.stderr)
+        return 1
+    except (RuntimeError, ConfigurationError) as error:
+        print(f"agent-run: {error}", file=sys.stderr)
+        return 1
+    print("A running agent-run applies the changes from its next agent turn.")
+    return 0
+
+
+def missing_brief(folder: Path, paper: bool) -> Optional[str]:
+    """Offer to write TASK.md; return an error when the run cannot start."""
+    if find_task(folder) or (paper and find_existing_pdf(folder)):
+        return None
+    if editing.interactive():
+        print(f"No TASK.md in {folder}. Opening your editor to write one.")
+        try:
+            editing.edit_task(folder)
+            return None
+        except editing.EditCancelled as error:
+            return f"{error}. A task brief is required to start."
+    if not paper:
+        return (
+            f"Create TASK.md (or task.md) in {folder} with your research question to start. "
+            "To work on an existing manuscript, use --paper."
+        )
+    return (
+        f"To start paper mode, create TASK.md (or task.md) in {folder} "
+        "or provide paper.pdf or main.pdf in the project."
+    )
+
+
+def project_defaults(settings: dict) -> dict:
+    """Turn a ``remote`` section into parser defaults; flags still override."""
+    defaults = {key: value for key, value in settings.items() if key != "folder"}
+    # String defaults pass through each option's type check.
+    for key in ("timeout", "heartbeat"):
+        if key in defaults:
+            defaults[key] = str(defaults[key])
+    return defaults
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["init"]:
+        return init_main(argv[1:])
+    if argv[:1] == ["update"]:
+        return update_main(argv[1:])
+
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    folder = args.folder.expanduser().resolve()
+    if args.folder and args.folder_option:
+        parser.error("give the project folder either as an argument or with --folder")
+    folder_argument = args.folder or args.folder_option
+    if not folder_argument:
+        parser.error("the project folder is required")
+
+    local_project = Path(folder_argument).expanduser()
+    try:
+        settings = project.remote_settings(local_project) if local_project.is_dir() else None
+    except ConfigurationError as error:
+        parser.error(str(error))
+    if settings is not None:
+        if args.folder_option:
+            parser.error(f"set the remote folder in {local_project / project.CONFIG_FILENAME}")
+        parser.set_defaults(**project_defaults(settings))
+        args = parser.parse_args(argv)
+        folder_argument = settings["folder"]
+    else:
+        local_project = None
+
+    if local_project is not None:
+        error = missing_brief(local_project, args.paper)
+        if error:
+            parser.error(error)
+
+    if args.ssh:
+        try:
+            return remote.launch(
+                args.ssh, folder_argument, runner_arguments(args),
+                status_gist=args.status_gist, local_project=local_project,
+            )
+        except (RuntimeError, ConfigurationError) as error:
+            print(f"agent-run: {error}", file=sys.stderr)
+            return 1
+
+    folder = Path(folder_argument).expanduser().resolve()
     if not folder.is_dir():
         parser.error(f"not a directory: {folder}")
 
-    if find_task(folder) is None:
-        if not args.paper:
-            parser.error(
-                f"Create TASK.md (or task.md) in {folder} with your research question to start. "
-                "To work on an existing manuscript, use --paper."
-            )
-        if find_existing_pdf(folder) is None:
-            parser.error(
-                f"To start paper mode, create TASK.md (or task.md) in {folder} "
-                "or provide paper.pdf or main.pdf in the project."
-            )
+    error = missing_brief(folder, args.paper)
+    if error:
+        parser.error(error)
 
     mode = "paper" if args.paper else "research"
     if args.status_gist:
         if not re.fullmatch(r"[0-9a-fA-F]{5,64}", args.status_gist):
             parser.error("--status-gist requires a hexadecimal GitHub Gist ID")
-        if not os.environ.get(GIST_TOKEN_ENV) and not shutil.which("gh"):
-            parser.error(f"--status-gist needs {GIST_TOKEN_ENV} or an authenticated GitHub CLI (gh)")
+        if not gist_token() and not shutil.which("gh"):
+            parser.error(
+                f"--status-gist needs {GIST_TOKEN_ENV}, ~/{GIST_TOKEN_PATH}, "
+                "or an authenticated GitHub CLI (gh)"
+            )
 
     try:
+        if not (folder / project.CONFIG_FILENAME).exists() and editing.interactive():
+            print(f"No {project.CONFIG_FILENAME} yet. Opening the standard agent settings in your editor.")
+            try:
+                editing.edit_config(folder)
+            except editing.EditCancelled as error:
+                print(f"agent-run: {error}", file=sys.stderr)
+                return 2
         config_path, created = ensure_agent_config(folder)
         if created:
             print(f"Created {config_path} with the standard agent settings.")
@@ -327,6 +517,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 verbose_output=args.verbose,
                 paper_mode=args.paper,
                 status_gist=args.status_gist,
+                status_log_tail=args.status_log_tail,
             )
         except (Exception, KeyboardInterrupt) as error:
             if args.email:

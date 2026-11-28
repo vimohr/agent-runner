@@ -1,5 +1,6 @@
 """Render a local status page and optionally update a GitHub Gist feed."""
 
+from collections import deque
 from datetime import datetime, timezone
 from http.client import HTTPException
 from importlib import resources
@@ -14,6 +15,10 @@ from urllib.request import Request, urlopen
 
 
 GIST_TOKEN_ENV = "AGENT_RUN_GIST_TOKEN"
+# Relative to the home directory; written by `agent-run --ssh`.
+GIST_TOKEN_PATH = ".config/agent-run/gist-token"
+LOG_TAIL_LINES = 10
+LOG_LINE_CHARS = 1000
 TURNS = {
     "investigate": ("Investigation", "Researcher"),
     "assess": ("Investigation", "Supervisor"),
@@ -23,9 +28,19 @@ TURNS = {
 }
 
 
+def gist_token() -> Optional[str]:
+    token = os.environ.get(GIST_TOKEN_ENV)
+    if token:
+        return token
+    path = Path.home() / GIST_TOKEN_PATH
+    if not path.is_file():
+        return None
+    return path.read_text(encoding="utf-8").strip() or None
+
+
 def publish_gist(gist: str, snapshot: str) -> None:
     payload = json.dumps({"files": {"status.json": {"content": snapshot}}})
-    token = os.environ.get(GIST_TOKEN_ENV)
+    token = gist_token()
     if token:
         if not token.isascii() or not token.isprintable() or " " in token:
             raise ValueError(f"{GIST_TOKEN_ENV} contains whitespace or an invalid character")
@@ -45,16 +60,31 @@ def publish_gist(gist: str, snapshot: str) -> None:
 
 
 class RunDashboard:
-    def __init__(self, directory: Path, mode: str, gist: Optional[str]):
+    def __init__(
+        self, directory: Path, mode: str, gist: Optional[str], *,
+        status_log_tail: bool = False, heartbeat_seconds: float = 30.0,
+    ):
         self.path = directory / "dashboard.html"
         self.project_name = directory.absolute().parent.name
         self.mode = mode
         self.gist = gist
+        self.heartbeat_seconds = heartbeat_seconds
+        self.log_tail: Optional[deque[str]] = (
+            deque(maxlen=LOG_TAIL_LINES) if status_log_tail else None
+        )
         self.events: list[dict] = []
         self.last_publish = 0.0
         self.template = resources.files("agent_runner").joinpath("index.html").read_text(
             encoding="utf-8",
         )
+
+    def record_log(self, message: str) -> None:
+        if self.log_tail is None:
+            return
+        for line in message.splitlines():
+            if len(line) > LOG_LINE_CHARS:
+                line = "…" + line[-(LOG_LINE_CHARS - 1):]
+            self.log_tail.append(line)
 
     def update(self, step: str, iteration: int, status: str) -> None:
         phase, agent = TURNS[step]
@@ -69,11 +99,16 @@ class RunDashboard:
         self.write(publish=time.monotonic() - self.last_publish >= 300)
 
     def write(self, *, publish: bool) -> None:
-        snapshot = json.dumps({
+        data = {
             "project_name": self.project_name,
             "mode": self.mode, "events": self.events[-20:],
             "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        }).replace("<", r"\u003c")
+            "heartbeat_seconds": self.heartbeat_seconds,
+        }
+        if self.log_tail is not None:
+            data["log_tail"] = list(self.log_tail)
+        # Keep literal closing script tags from log output out of the embedded JSON.
+        snapshot = json.dumps(data).replace("<", r"\u003c")
         try:
             temp = self.path.with_suffix(".tmp.html")
             temp.write_text(

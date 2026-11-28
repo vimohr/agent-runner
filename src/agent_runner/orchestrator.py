@@ -9,6 +9,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Optional, Sequence, TextIO
@@ -16,7 +17,8 @@ from typing import Optional, Sequence, TextIO
 from . import __version__
 from .checkpoint import load_checkpoint, project_checkpoint, save_checkpoint
 from .config import (
-    AgentCommands, DEFAULT_JOURNAL, prompt_for, reviewer_command_for,
+    AgentCommands, CONFIG_FILENAME, ConfigurationError, DEFAULT_JOURNAL,
+    load_agent_commands, prompt_for, reviewer_command_for,
 )
 from .documents import find_existing_pdf, find_task
 from .dashboard import GIST_TOKEN_ENV, RunDashboard
@@ -49,6 +51,12 @@ LITERATURE_SEARCH_INSTRUCTION = (
     "explain what was already established and what contribution, if any, remains. "
     "If access or coverage is limited, record what you could search and qualify any "
     "novelty claims accordingly. An unsuccessful search alone cannot establish novelty."
+)
+
+SCRATCH_INSTRUCTION = (
+    "Put temporary files and scratch directories under $TMPDIR, not /tmp. "
+    "$TMPDIR is deleted when your turn ends, so save anything you need to keep "
+    "in the project."
 )
 
 
@@ -101,6 +109,31 @@ def run(
     label: str = "agent",
     terminal_label: Optional[str] = None,
 ) -> str:
+    """Run an agent with a private scratch directory removed after it exits."""
+    scratch_root = ROOT / ".agent-run" / "tmp"
+    scratch_root.mkdir(parents=True, exist_ok=True)
+    # Agents otherwise fill the shared /tmp, which breaks later agents and mail.
+    # Cleanup is best effort: a stray child may still hold files open.
+    with tempfile.TemporaryDirectory(
+        dir=scratch_root, prefix=f"{label.split()[0]}-", ignore_cleanup_errors=True,
+    ) as scratch:
+        environment = {
+            key: value for key, value in os.environ.items() if key != GIST_TOKEN_ENV
+        }
+        environment.update(TMPDIR=scratch, TMP=scratch, TEMP=scratch)
+        return _run_process(
+            cmd, cwd, environment, label=label, terminal_label=terminal_label,
+        )
+
+
+def _run_process(
+    cmd: Sequence[str],
+    cwd: Optional[Path],
+    environment: dict[str, str],
+    *,
+    label: str,
+    terminal_label: Optional[str],
+) -> str:
     """Run an agent, logging all output and optionally streaming it live."""
     working_directory = cwd or ROOT
     log_directory = ROOT / ".agent-run"
@@ -113,7 +146,7 @@ def run(
     process = subprocess.Popen(
         cmd,
         cwd=working_directory,
-        env={key: value for key, value in os.environ.items() if key != GIST_TOKEN_ENV},
+        env=environment,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -162,8 +195,13 @@ def run(
     timed_out = False
 
     with log_path.open("a", encoding="utf-8", buffering=1) as log:
+        def write_log(message: str) -> None:
+            log.write(message)
+            if DASHBOARD is not None:
+                DASHBOARD.record_log(message)
+
         timestamp = time.strftime("%Y-%m-%d %H:%M:%S %z")
-        log.write(
+        write_log(
             f"\n=== {timestamp} | {label} | PID {process.pid} ===\n"
             f"cwd: {working_directory}\ncommand: {display_command}\n"
         )
@@ -183,7 +221,7 @@ def run(
                         f"stopping PID {process.pid}."
                     )
                     print(f"[{terminal_label}] {detail}", file=sys.stderr, flush=True)
-                    log.write(f"[{label}] {detail}\n")
+                    write_log(f"[{label}] {detail}\n")
                     _stop_process(process)
 
                 if (
@@ -196,7 +234,7 @@ def run(
                         f"elapsed {_elapsed(now - started)})."
                     )
                     print(f"[{terminal_label}] {detail}", file=sys.stderr, flush=True)
-                    log.write(f"[{label}] {detail}\n")
+                    write_log(f"[{label}] {detail}\n")
                     next_heartbeat = now + HEARTBEAT_SECONDS
                     if DASHBOARD is not None:
                         DASHBOARD.heartbeat()
@@ -213,7 +251,7 @@ def run(
                 if STREAM_AGENT_OUTPUT:
                     destination = sys.stdout if stream_name == "stdout" else sys.stderr
                     print(line, end="", file=destination, flush=True)
-                log.write(f"[{stream_name}] {line}")
+                write_log(f"[{stream_name}] {line}")
                 stripped = line.strip()
                 if stripped:
                     recent = recent_stdout if stream_name == "stdout" else recent_stderr
@@ -225,13 +263,13 @@ def run(
         except KeyboardInterrupt:
             detail = f"interrupted; stopping PID {process.pid}."
             print(f"[{terminal_label}] {detail}", file=sys.stderr, flush=True)
-            log.write(f"[{label}] {detail}\n")
+            write_log(f"[{label}] {detail}\n")
             _stop_process(process)
             raise
 
         returncode = process.wait()
         elapsed = _elapsed(time.monotonic() - started)
-        log.write(f"=== exit {returncode} | elapsed {elapsed} ===\n")
+        write_log(f"=== exit {returncode} | elapsed {elapsed} ===\n")
 
     if (timed_out or returncode != 0) and not STREAM_AGENT_OUTPUT:
         recent = recent_stderr or recent_stdout
@@ -377,7 +415,10 @@ def render_prompt(template: str, **values: object) -> str:
     )
     for name, value in values.items():
         prompt = prompt.replace(f"{{{{{name}}}}}", str(value))
-    return LITERATURE_SEARCH_INSTRUCTION + "\n\n" + prompt.strip() + "\n"
+    return (
+        LITERATURE_SEARCH_INSTRUCTION + "\n\n" + SCRATCH_INSTRUCTION + "\n\n"
+        + prompt.strip() + "\n"
+    )
 
 
 def journal_instruction(journal: str, *, paper_mode: bool = False) -> str:
@@ -559,6 +600,22 @@ def advance(step: str, iteration: int, *, paper_mode: bool) -> str:
     return "accepted" if decision == "ACCEPT" else "write"
 
 
+def reload_commands() -> None:
+    """Apply edits to agent-run.json from the next turn on."""
+    global COMMANDS
+    if not (ROOT / CONFIG_FILENAME).is_file():
+        return
+    try:
+        commands = load_agent_commands(ROOT)
+    except ConfigurationError as error:
+        # A typo in a live edit should not end a long run.
+        print(f"agent-run: keeping the previous agent settings: {error}", file=sys.stderr)
+        return
+    if commands != COMMANDS:
+        print(f"Reloaded agent settings from {CONFIG_FILENAME}.")
+        COMMANDS = commands
+
+
 def main(
     project_root: Path,
     commands: AgentCommands,
@@ -568,6 +625,7 @@ def main(
     verbose_output: bool = False,
     paper_mode: bool = False,
     status_gist: Optional[str] = None,
+    status_log_tail: bool = False,
 ) -> None:
     global ROOT, PAPER, FEEDBACK, REVIEWER_FEEDBACK, COMMANDS
     global AGENT_TIMEOUT_SECONDS, HEARTBEAT_SECONDS, STREAM_AGENT_OUTPUT, DASHBOARD
@@ -596,13 +654,17 @@ def main(
             PAPER = ROOT / relative_pdf
             print(f"Resuming {step} for {relative_pdf}.")
 
-        dashboard = RunDashboard(checkpoint.parent, mode, status_gist)
+        dashboard = RunDashboard(
+            checkpoint.parent, mode, status_gist,
+            status_log_tail=status_log_tail, heartbeat_seconds=heartbeat_seconds,
+        )
         print(f"{mode.capitalize()} mode. Dashboard: {dashboard.path}")
         last_iteration = iteration + MAX_ITERATIONS - 1
         DASHBOARD = dashboard
         try:
             while iteration <= last_iteration:
                 print(f"\n=== {step} (iteration {iteration}) ===")
+                reload_commands()
                 dashboard.update(step, iteration, "Running")
                 next_step = advance(step, iteration, paper_mode=paper_mode)
                 if next_step == "accepted":

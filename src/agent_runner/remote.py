@@ -9,31 +9,36 @@ import subprocess
 from pathlib import Path
 from typing import Optional, Sequence
 
-from . import project
+from . import install, project
 from .dashboard import GIST_TOKEN_PATH
 
 
 DASHBOARD_URL_ENV = "AGENT_RUN_DASHBOARD_URL"
 GIST_DESCRIPTION_PREFIX = "agent-run status: "
 
-# Expands a leading "~/" remotely, then prints whether the runner has used
-# the folder before and its absolute path.
+# Expands a leading "~/" remotely, then prints the installed runner version,
+# whether the runner has used the folder before, and the absolute path.
 RESOLVE_FOLDER = r'''
 folder=$1
 case $folder in "~") folder=$HOME ;; "~/"*) folder=$HOME/${folder#"~/"} ;; esac
 if [ "$3" = create ]; then mkdir -p -- "$folder" || exit 3; fi
 cd -- "$folder" || exit 3
-command -v agent-run >/dev/null || { echo "agent-run is not installed on $(hostname)" >&2; exit 4; }
 if [ -n "$2" ]; then
     umask 077
     mkdir -p -- "$(dirname -- "$HOME/$2")"
     cat > "$HOME/$2"
 fi
+if command -v agent-run >/dev/null; then agent-run --version | head -n 1; else echo missing; fi
 if [ -d .agent-run ]; then echo existing; else echo new; fi
 pwd -P
 '''
 
 EXTRACT = 'cd -- "$1" && tar -xf -'
+
+INSTALL = r'''
+command -v uv >/dev/null || { echo "uv is not installed on $(hostname)" >&2; exit 5; }
+uv tool install --force "$1"
+'''
 
 # Attaches to a live runner, otherwise starts one in a new window of the
 # project's screen session (or a new session). Never types into a window
@@ -104,6 +109,29 @@ def ensure_status_gist(host: str, folder: str) -> str:
     return url.rstrip("/").rsplit("/", 1)[-1]
 
 
+def sync_install(host: str, remote_version: str) -> None:
+    """Install this runner's exact commit on ``host`` when it differs."""
+    source = install.git_source()
+    if source is None:
+        if remote_version == "missing":
+            raise RuntimeError(
+                f"agent-run is not installed on {host}, and this copy is not installed "
+                "from Git, so it cannot be copied there. Install it on the host with: "
+                "uv tool install git+https://github.com/vimohr/agent-runner.git"
+            )
+        print(f"agent-run: local copy is not a Git install; using {remote_version} on {host}.")
+        return
+    url, commit = source
+    remote_commit = install.reported_commit(remote_version)
+    if remote_commit and commit.startswith(remote_commit):
+        return
+    print(f"Installing agent-run {commit[:install.COMMIT_LENGTH]} on {host} "
+          f"(found: {remote_version}).")
+    result = _ssh(host, INSTALL, f"git+{url}@{commit}")
+    if result.returncode != 0:
+        raise RuntimeError(f"installing agent-run on {host} failed: {result.stderr.strip()}")
+
+
 def _upload(host: str, remote_folder: str, local_project: Path, *, new: bool) -> list[Path]:
     files = project.upload_files(local_project, new=new)
     uploaded = _ssh(
@@ -150,7 +178,8 @@ def launch(host: str, folder: str, runner_arguments: Sequence[str], *,
         if resolved.returncode == 3:
             detail = f"no folder {folder} on {host}"
         raise RuntimeError(detail)
-    state, remote_folder = resolved.stdout.strip().splitlines()[-2:]
+    remote_version, state, remote_folder = resolved.stdout.strip().splitlines()[-3:]
+    sync_install(host, remote_version)
 
     if local_project:
         files = _upload(host, remote_folder, local_project, new=state == "new")

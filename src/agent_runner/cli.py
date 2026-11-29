@@ -16,6 +16,7 @@ import sys
 from typing import Optional, Sequence
 
 from . import editing, orchestrator, project, remote
+from .install import version_string
 from .config import (
     ConfigurationError,
     ensure_agent_config,
@@ -270,7 +271,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--version",
         action="version",
-        version=f"%(prog)s {orchestrator.__version__}",
+        version=f"%(prog)s {version_string()}",
     )
     return parser
 

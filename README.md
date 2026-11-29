@@ -130,7 +130,16 @@ the run continues. Rerun the same command to resume after an error or to
 reattach. If a runner is already active in the folder, the command only
 attaches. Otherwise it starts the runner in a new window of the existing
 session, or in a new session. A leading `~/` in `--folder` refers to the remote
-home directory. `agent-run` must be installed on the remote host.
+home directory.
+
+Before starting, the command makes the host run the same code as your machine.
+`agent-run --version` shows the Git commit of an installation from GitHub, for
+example `agent-run 0.7.4 (b800f7f81f19)`. If the host has no `agent-run`, an
+older release, or a different commit, the command installs your local commit
+there with `uv tool install --force git+URL@COMMIT`. The host needs `uv`, `git`,
+and access to the repository. This works when your local copy was installed
+from GitHub with `uv tool install` or `pipx`; an editable or local-path install
+cannot be copied, so the host's existing installation is used instead.
 
 With an authenticated [GitHub CLI](https://cli.github.com/) on your machine,
 the command also sets up the status feed described under

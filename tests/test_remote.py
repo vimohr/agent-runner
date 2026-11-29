@@ -99,17 +99,22 @@ class LaunchTests(unittest.TestCase):
             calls.append((command, kwargs))
             result = subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
             if "-t" not in command:
-                result.stdout = b"Last login banner\nexisting\n/scratch/vimohr/project\n"
+                result.stdout = (
+                    b"Last login banner\nagent-run 0.7.4 (b800f7f12345)\n"
+                    b"existing\n/scratch/vimohr/project\n"
+                )
             return result
 
         with patch.object(remote.shutil, "which", return_value="/usr/bin/gh"), \
                 patch.object(remote, "_gh", return_value="secret-token"), \
                 patch.object(remote, "ensure_status_gist", return_value="abc123") as gist, \
+                patch.object(remote, "sync_install") as sync, \
                 patch.object(remote.subprocess, "run", side_effect=run), \
                 patch("sys.stdout", new_callable=io.StringIO) as stdout:
             self.assertEqual(remote.launch("cluster", "~/project", ["--paper"], status_gist=None), 0)
 
         gist.assert_called_once_with("cluster", "/scratch/vimohr/project")
+        sync.assert_called_once_with("cluster", "agent-run 0.7.4 (b800f7f12345)")
         (resolve, resolve_options), (attach, _) = calls
         self.assertEqual(resolve[:2], ["ssh", "cluster"])
         self.assertEqual(resolve_options["input"], b"secret-token\n")
@@ -123,7 +128,7 @@ class LaunchTests(unittest.TestCase):
     def test_explicit_gist_is_used_without_creating_one(self):
         def run(command, **kwargs):
             return subprocess.CompletedProcess(
-                command, 0, stdout=b"existing\n/srv/project\n", stderr=b"",
+                command, 0, stdout=b"agent-run 0.7.4\nexisting\n/srv/project\n", stderr=b"",
             )
 
         for gh_path, token in (("/usr/bin/gh", b"secret-token\n"), (None, None)):
@@ -131,6 +136,7 @@ class LaunchTests(unittest.TestCase):
                     patch.object(remote.shutil, "which", return_value=gh_path), \
                     patch.object(remote, "_gh", return_value="secret-token"), \
                     patch.object(remote, "ensure_status_gist") as gist, \
+                    patch.object(remote, "sync_install"), \
                     patch.object(remote.subprocess, "run", side_effect=run) as ssh, \
                     patch("sys.stdout", new_callable=io.StringIO):
                 remote.launch("cluster", "/srv/project", [], status_gist="def456")
@@ -148,12 +154,55 @@ class LaunchTests(unittest.TestCase):
             remote.launch("cluster", "/missing", [], status_gist="def456")
 
 
+class SyncInstallTests(unittest.TestCase):
+    SOURCE = ("https://github.com/vimohr/agent-runner.git", "b800f7f123456789" + "0" * 24)
+
+    def run_sync(self, remote_version, source=SOURCE, returncode=0):
+        result = subprocess.CompletedProcess([], returncode, stdout="", stderr="no network")
+        with patch.object(remote.install, "git_source", return_value=source), \
+                patch.object(remote, "_ssh", return_value=result) as ssh, \
+                patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            remote.sync_install("cluster", remote_version)
+        return ssh, stdout.getvalue()
+
+    def test_same_commit_is_left_alone(self):
+        ssh, _ = self.run_sync("agent-run 0.7.4 (b800f7f12345)")
+        ssh.assert_not_called()
+
+    def test_missing_old_or_different_install_gets_local_commit(self):
+        for version in ("missing", "agent-run 0.7.3", "agent-run 0.7.4 (c349a0d60bc7)"):
+            with self.subTest(version=version):
+                ssh, output = self.run_sync(version)
+                ssh.assert_called_once_with(
+                    "cluster", remote.INSTALL,
+                    f"git+{self.SOURCE[0]}@{self.SOURCE[1]}",
+                )
+                self.assertIn("Installing agent-run b800f7f12345 on cluster", output)
+
+    def test_failed_install_is_reported(self):
+        with self.assertRaisesRegex(RuntimeError, "no network"):
+            self.run_sync("missing", returncode=1)
+
+    def test_non_git_copy_uses_remote_install_or_explains(self):
+        ssh, output = self.run_sync("agent-run 0.7.3", source=None)
+        ssh.assert_not_called()
+        self.assertIn("using agent-run 0.7.3 on cluster", output)
+        with self.assertRaisesRegex(RuntimeError, "not installed on cluster"):
+            self.run_sync("missing", source=None)
+
+    def test_version_output_reports_commit(self):
+        with patch.object(remote.install, "git_source", return_value=self.SOURCE):
+            self.assertEqual(remote.install.version_string().split()[-1], "(b800f7f12345)")
+        self.assertEqual(remote.install.reported_commit("agent-run 0.7.4 (b800f7f12345)"), "b800f7f12345")
+        self.assertIsNone(remote.install.reported_commit("agent-run 0.7.3"))
+
+
 class ResolveScriptTests(unittest.TestCase):
     def run_script(self, home, folder, token_path="", token=None, create=""):
         bin_directory = home / "bin"
         bin_directory.mkdir(exist_ok=True)
         fake = bin_directory / "agent-run"
-        fake.write_text("#!/bin/sh\n")
+        fake.write_text("#!/bin/sh\necho 'agent-run 0.7.4 (b800f7f12345)'\n")
         fake.chmod(0o755)
         environment = {"HOME": str(home), "PATH": f"{bin_directory}:/usr/bin:/bin"}
         return subprocess.run(
@@ -167,7 +216,8 @@ class ResolveScriptTests(unittest.TestCase):
             (home / "project").mkdir()
             result = self.run_script(home, "~/project", dashboard.GIST_TOKEN_PATH, "tok\n")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.split(), ["new", str(home / "project")])
+            self.assertEqual(result.stdout.splitlines()[-2:], ["new", str(home / "project")])
+            self.assertEqual(result.stdout.splitlines()[0], "agent-run 0.7.4 (b800f7f12345)")
             token = home / dashboard.GIST_TOKEN_PATH
             self.assertEqual(token.read_text(), "tok\n")
             self.assertEqual(token.stat().st_mode & 0o777, 0o600)
@@ -181,10 +231,10 @@ class ResolveScriptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary).resolve()
             result = self.run_script(home, "~/a/b", create="create")
-            self.assertEqual(result.stdout.split(), ["new", str(home / "a/b")])
+            self.assertEqual(result.stdout.splitlines()[-2:], ["new", str(home / "a/b")])
             (home / "a/b/.agent-run").mkdir()
             result = self.run_script(home, "~/a/b", create="create")
-            self.assertEqual(result.stdout.split(), ["existing", str(home / "a/b")])
+            self.assertEqual(result.stdout.splitlines()[-2:], ["existing", str(home / "a/b")])
 
 
 if __name__ == "__main__":

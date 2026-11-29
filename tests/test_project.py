@@ -78,7 +78,7 @@ class SettingsTests(unittest.TestCase):
             launch.assert_called_once_with(
                 "cluster", "/scratch/hh",
                 ["--email=me@example.com", "--timeout", "3600", "--heartbeat", "10"],
-                status_gist="abc123", local_project=folder,
+                status_gist="abc123", local_project=folder, attach=False,
             )
 
     def test_invalid_email_setting_is_reported(self):

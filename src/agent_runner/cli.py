@@ -290,8 +290,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="project folder; with --ssh, a path on the remote host")
     parser.add_argument(
         "--ssh", metavar="HOST",
-        help="run on HOST in a screen session named after the folder and attach to it; "
+        help="run on HOST in a detached screen session named after the folder; "
              "creates a status Gist with gh unless --status-gist is given",
+    )
+    parser.add_argument(
+        "--attach", action="store_true",
+        help="with --ssh, attach to the runner's screen window after starting",
     )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--paper", "--paper=true", action="store_true",
@@ -540,6 +544,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return remote.launch(
                 args.ssh, folder_argument, runner_arguments(args),
                 status_gist=args.status_gist, local_project=local_project,
+                attach=args.attach,
             )
         except (RuntimeError, ConfigurationError) as error:
             print(f"agent-run: {error}", file=sys.stderr)

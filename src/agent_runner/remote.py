@@ -55,33 +55,70 @@ command -v uv >/dev/null || { echo "uv is not installed on $(hostname)" >&2; exi
 uv tool install --force "$1"
 '''
 
-# Attaches to a live runner, otherwise starts one in a new window of the
-# project's screen session (or a new session). Never types into a window
-# that may be running something else. Attaching shows the session's previous
-# window unless one is named with -p, so the runner's window gets a title of
-# at most 20 characters (screen truncates longer ones), recorded for later
-# attaches.
+# Starts a runner in a new window of the project's screen session (or a new
+# session) unless one is active, then leaves it detached or attaches to it.
+# Never types into a window that may be running something else. Attaching
+# shows the session's previous window unless one is named with -p, so the
+# runner's window gets a title of at most 20 characters (screen truncates
+# longer ones), recorded for later attaches. A detached start waits until the
+# runner holds the project lock, or shows the window's last output.
 LAUNCH = r'''
 cd -- "$1" || exit 3
 name=$2
 command=$3
+attach=$4
+mode=$5
+wait_seconds=${6:-20}
 mkdir -p .agent-run
+lock=.agent-run/workflow.lock
 window_file=.agent-run/screen-window
 title=agent-run-$(date +%H%M%S)
+started=
 if screen -ls "$name" | grep -q "[0-9][.]$name[[:space:]]"; then
-    if flock -n .agent-run/workflow.lock true; then
+    if flock -n "$lock" true; then
         screen -S "$name" -X screen -t "$title" bash -lc "$command; exec bash"
         echo "$title" > "$window_file"
+        started=1
     else
-        echo "A runner is already active in $1; attaching."
+        echo "A runner is already active in $1."
         title=$(cat "$window_file" 2>/dev/null)
     fi
 else
     screen -dmS "$name" -t "$title" bash -lc "$command; exec bash"
     echo "$title" > "$window_file"
+    started=1
 fi
-if [ -n "$title" ]; then exec screen -d -r "$name" -p "$title"; fi
-exec screen -d -r "$name"
+# The runner asks in its window for a missing brief or agent settings.
+if [ -n "$started" ] && [ "$attach" != attach ]; then
+    if [ ! -f agent-run.json ] || { [ "$mode" = research ] && [ ! -f TASK.md ] && [ ! -f task.md ]; }; then
+        echo "The runner needs your input; attaching."
+        attach=attach
+    fi
+fi
+if [ "$attach" = attach ]; then
+    if [ -n "$title" ]; then exec screen -d -r "$name" -p "$title"; fi
+    exec screen -d -r "$name"
+fi
+[ -n "$started" ] || exit 0
+waited=0
+while [ "$waited" -lt "$wait_seconds" ]; do
+    if ! flock -n "$lock" true; then
+        echo "The runner is running in screen session $name, window $title."
+        exit 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+done
+echo "The runner did not start within $wait_seconds seconds. Last output in window $title:" >&2
+rm -f .agent-run/screen-output.txt
+screen -S "$name" -p "$title" -X hardcopy "$PWD/.agent-run/screen-output.txt"
+sleep 0.5
+if [ -f .agent-run/screen-output.txt ]; then
+    grep -v '^[[:space:]]*$' .agent-run/screen-output.txt | tail -n 15 >&2
+else
+    echo "(the window has closed; see .agent-run/agent-run.log)" >&2
+fi
+exit 7
 '''
 
 
@@ -220,7 +257,8 @@ def edit_remote_specs(host: str, folder: str, edit: Callable[[Path], None]) -> l
 
 
 def launch(host: str, folder: str, runner_arguments: Sequence[str], *,
-           status_gist: Optional[str], local_project: Optional[Path] = None) -> int:
+           status_gist: Optional[str], local_project: Optional[Path] = None,
+           attach: bool = False) -> int:
     """Start or resume ``agent-run`` for ``folder`` on ``host`` and attach to it.
 
     With ``local_project``, the remote folder is created if needed and the
@@ -262,5 +300,13 @@ def launch(host: str, folder: str, runner_arguments: Sequence[str], *,
 
     name = session_name(remote_folder)
     command = shlex.join(["agent-run", ".", *arguments])
-    print(f"Attaching to screen session {name!r} on {host}. Detach with Ctrl-A D.")
-    return _ssh(host, LAUNCH, remote_folder, name, command, tty=True).returncode
+    mode = "paper" if "--paper" in arguments else "research"
+    if attach:
+        print(f"Attaching to screen session {name!r} on {host}. Detach with Ctrl-A D.")
+    returncode = _ssh(
+        host, LAUNCH, remote_folder, name, command,
+        "attach" if attach else "detach", mode, tty=True,
+    ).returncode
+    if returncode == 0 and not attach:
+        print(f"Watch it with: ssh -t {host} screen -r {name}  (detach with Ctrl-A D)")
+    return returncode

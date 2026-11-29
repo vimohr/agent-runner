@@ -104,7 +104,7 @@ agent-run update ~/agent-runs/project
 `remote` section, then opens `TASK.md` and `agent-run.json` in your editor. It
 never overwrites existing files. The
 section accepts `ssh` and `folder` (both required) and the optional settings
-`email`, `paper`, `status_gist`, `status_log_tail`, `timeout`, `heartbeat`,
+`email`, `paper`, `status_gist`, `status_log_tail`, `timeout`, `heartbeat`, `attach`,
 and `verbose`, which match the command-line options of the same name.
 Options given on the command line take precedence.
 
@@ -125,12 +125,18 @@ agent-run --ssh=99problems --folder=/scratch/you/project --email="you@example.co
 
 The command connects to the host, changes to the folder, and runs `agent-run .`
 with the remaining options inside a `screen` session named after the folder
-(here `project`). It then attaches you to that session; detach with Ctrl-A D and
-the run continues. Rerun the same command to resume after an error or to
-reattach. If a runner is already active in the folder, the command only
-attaches. Otherwise it starts the runner in a new window of the existing
-session, or in a new session. A leading `~/` in `--folder` refers to the remote
-home directory.
+(here `project`). The session stays detached: the command waits until the
+runner holds the project lock, reports that it is running, and returns. If the
+runner stops during startup, the command shows the last lines of its window and
+exits with an error. Watch the run with `ssh -t HOST screen -r project` and
+detach with Ctrl-A D. Add `--attach` to attach right after starting; if a runner
+is already active, `--attach` opens its window. The command also attaches when
+the runner needs your input, for example to write a missing `TASK.md`.
+
+Rerun the same command to resume after an error. If a runner is already active
+in the folder, the command leaves it alone. Otherwise it starts the runner in a
+new window of the existing session, or in a new session. A leading `~/` in
+`--folder` refers to the remote home directory.
 
 Before starting, the command makes the host run the same code as your machine.
 `agent-run --version` shows the Git commit of an installation from GitHub, for

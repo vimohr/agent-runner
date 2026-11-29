@@ -34,7 +34,7 @@ class RunnerArgumentTests(unittest.TestCase):
             "--timeout", "3600", "--heartbeat", "10", "--verbose",
         ])
         # New options must be forwarded or listed here deliberately.
-        local_only = {"help", "version", "folder", "folder_option", "ssh", "status_gist"}
+        local_only = {"help", "version", "folder", "folder_option", "ssh", "status_gist", "attach"}
         forwarded = {"paper", "status_log_tail", "email", "timeout", "heartbeat", "verbose"}
         dests = {action.dest for action in cli.build_parser()._actions}
         self.assertEqual(dests - local_only, forwarded)
@@ -50,7 +50,7 @@ class RunnerArgumentTests(unittest.TestCase):
             )
         launch.assert_called_once_with(
             "cluster", "/scratch/project", ["--paper"],
-            status_gist=None, local_project=None,
+            status_gist=None, local_project=None, attach=False,
         )
 
     def test_folder_must_be_given_exactly_once(self):
@@ -123,6 +123,8 @@ class LaunchTests(unittest.TestCase):
         for command, _ in calls:
             self.assertNotIn("secret-token", " ".join(command))
         self.assertIn("agent-run . --paper --status-gist abc123", attach[-1])
+        self.assertTrue(attach[-1].endswith(" detach paper"), attach[-1])
+        self.assertIn("ssh -t cluster screen -r project", stdout.getvalue())
         self.assertIn("project", attach[-1])
         self.assertIn("https://gist.github.com/abc123", stdout.getvalue())
 

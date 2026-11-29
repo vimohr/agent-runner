@@ -22,6 +22,7 @@ REMOTE_SETTINGS: Mapping[str, tuple[type, ...]] = {
     "timeout": (int, float),
     "heartbeat": (int, float),
     "verbose": (bool,),
+    "attach": (bool,),
 }
 TASK_FILENAMES = ("TASK.md", "task.md")
 EXCLUDED_NAMES = {".agent-run", ".git", ".venv", "__pycache__", ".DS_Store"}

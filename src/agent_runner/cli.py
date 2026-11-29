@@ -16,7 +16,7 @@ import sys
 import tempfile
 from typing import Optional, Sequence
 
-from . import editing, orchestrator, project, remote, server
+from . import editing, orchestrator, project, remote, server, service
 from .install import version_string
 from .config import (
     ConfigurationError,
@@ -480,8 +480,19 @@ def dashboard_main(argv: Sequence[str]) -> int:
     )
     parser.add_argument("--port", type=int, default=8765, help="local port (default: 8765)")
     parser.add_argument("--no-browser", action="store_true", help="do not open a browser")
+    startup = parser.add_mutually_exclusive_group()
+    startup.add_argument("--install", action="store_true",
+                         help="start the dashboard at login (macOS LaunchAgent)")
+    startup.add_argument("--uninstall", action="store_true",
+                         help="stop starting the dashboard at login")
     args = parser.parse_args(argv)
     try:
+        if args.install:
+            service.install(args.port)
+            return 0
+        if args.uninstall:
+            service.uninstall()
+            return 0
         return server.serve(args.port, open_browser=not args.no_browser)
     except (RuntimeError, OSError) as error:
         print(f"agent-run: {error}", file=sys.stderr)

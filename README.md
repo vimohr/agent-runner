@@ -192,6 +192,21 @@ current project, status, and host. The page refreshes the selected run every 30
 seconds. The server listens only on `127.0.0.1`, serves only Gists in the pool,
 and stops with Ctrl-C.
 
+On macOS, keep the dashboard available at all times:
+
+```sh
+agent-run dashboard --install     # start at login, restart if it stops
+agent-run dashboard --uninstall
+```
+
+`--install` writes a LaunchAgent to
+`~/Library/LaunchAgents/io.github.agent-runner.dashboard.plist` and starts it,
+so `http://127.0.0.1:8765/` (or the `--port` you give) can be bookmarked. The
+agent runs the installed `agent-run`, so `uv tool upgrade agent-runner` updates
+it; reinstall or log in again to load the new version. Its output goes to
+`~/Library/Logs/agent-run-dashboard.log`. While it runs, `agent-run dashboard`
+opens the browser on it instead of starting a second server.
+
 After an interruption, rerun the same command. The runner saves the pending
 mode, round, pending turn and selected PDF path in `.agent-run/workflow.json`.
 Resume with the same mode. An interrupted turn

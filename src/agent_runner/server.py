@@ -1,5 +1,6 @@
 """Serve a local dashboard for the runs in the status Gist pool."""
 
+import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 import json
@@ -7,6 +8,8 @@ import shutil
 import threading
 import time
 from typing import Callable
+from urllib.error import URLError
+from urllib.request import urlopen
 import webbrowser
 
 from . import remote
@@ -102,10 +105,28 @@ def make_handler(cache: GistCache) -> type[BaseHTTPRequestHandler]:
     return DashboardHandler
 
 
+def _dashboard_running(url: str) -> bool:
+    try:
+        with urlopen(url, timeout=2) as response:
+            return SERVER_MARKER in response.read().decode("utf-8", "replace")
+    except (URLError, OSError):
+        return False
+
+
 def serve(port: int, *, open_browser: bool = True) -> int:
     if shutil.which("gh") is None:
         raise RuntimeError("the dashboard reads status Gists with gh; install and log in to gh")
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(GistCache()))
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(GistCache()))
+    except OSError as error:
+        url = f"http://127.0.0.1:{port}/"
+        # Typically the login service; reuse it instead of failing.
+        if error.errno == errno.EADDRINUSE and _dashboard_running(url):
+            print(f"The dashboard is already running: {url}")
+            if open_browser:
+                webbrowser.open(url)
+            return 0
+        raise
     url = f"http://127.0.0.1:{server.server_address[1]}/"
     print(f"Dashboard: {url}  (Ctrl-C to stop)")
     if open_browser:

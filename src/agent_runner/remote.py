@@ -1,5 +1,6 @@
 """Start or resume a runner inside a named screen session on an SSH host."""
 
+from datetime import datetime, timezone
 import io
 import json
 import os
@@ -18,6 +19,10 @@ from .dashboard import GIST_TOKEN_PATH
 
 DASHBOARD_URL_ENV = "AGENT_RUN_DASHBOARD_URL"
 GIST_DESCRIPTION_PREFIX = "agent-run status: "
+# Local settings; "status_gists" lists reusable dashboard Gists.
+SETTINGS_PATH = ".config/agent-run/settings.json"
+# A "Running" feed this quiet belongs to a run that was killed.
+STALE_SECONDS = 30 * 60
 
 # Expands a leading "~/" remotely, then prints the installed runner version,
 # whether the runner has used the folder before, and the absolute path.
@@ -156,19 +161,127 @@ def _gh(*args: str, input_text: Optional[str] = None) -> str:
     return result.stdout.strip()
 
 
+def _settings_file() -> Path:
+    return Path.home() / SETTINGS_PATH
+
+
+def load_settings() -> dict:
+    path = _settings_file()
+    if not path.is_file():
+        return {}
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"could not read {path}: {error}") from error
+    if not isinstance(settings, dict):
+        raise RuntimeError(f"{path} must contain a JSON object")
+    return settings
+
+
+def status_gist_pool() -> list[str]:
+    """Read the reusable status Gist IDs from the local settings file."""
+    pool = load_settings().get("status_gists", [])
+    if not isinstance(pool, list) or not all(
+        isinstance(gist, str) and re.fullmatch(r"[0-9a-fA-F]{5,64}", gist) for gist in pool
+    ):
+        raise RuntimeError(f"'status_gists' in {_settings_file()} must be a list of Gist IDs")
+    return pool
+
+
+def add_to_pool(gist: str) -> None:
+    """Append ``gist`` to the pool so that later runs can recycle it."""
+    settings = load_settings()
+    pool = status_gist_pool()
+    if gist in pool:
+        return
+    settings["status_gists"] = [*pool, gist]
+    path = _settings_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(path)
+    print(f"Added status Gist {gist} to ~/{SETTINGS_PATH}.")
+
+
+def _read_slot(gist: str) -> tuple[str, dict]:
+    raw = _gh("api", f"gists/{gist}", "--jq",
+              '[.description, (.files["status.json"].content // "")]')
+    description, content = json.loads(raw)
+    try:
+        snapshot = json.loads(content) if content.strip() else {}
+    except json.JSONDecodeError:
+        snapshot = {}
+    return description or "", snapshot if isinstance(snapshot, dict) else {}
+
+
+def slot_is_free(snapshot: dict, now: Optional[datetime] = None) -> bool:
+    """A feed is free unless its last event is a recently updated "Running"."""
+    events = snapshot.get("events") or []
+    if not events or events[-1].get("status") != "Running":
+        return True
+    try:
+        updated = datetime.fromisoformat(snapshot["updated"])
+        heartbeat = float(snapshot.get("heartbeat_seconds", 0))
+    except (KeyError, TypeError, ValueError):
+        return True
+    age = ((now or datetime.now(timezone.utc)) - updated).total_seconds()
+    return age > max(STALE_SECONDS, 3 * heartbeat)
+
+
+def choose_pool_gist(pool: Sequence[str], host: str, folder: str) -> Optional[str]:
+    """Pick this project's slot, else a free one, and label it for this project."""
+    description = f"{GIST_DESCRIPTION_PREFIX}{host}:{folder}"
+    project_name = folder.rstrip("/").rsplit("/", 1)[-1]
+    slots = [(gist, *_read_slot(gist)) for gist in pool]
+
+    def owned(slot_description: str, snapshot: dict) -> bool:
+        if slot_description == description:
+            return True
+        # Gists made by hand carry no runner description; match the project name.
+        return (not slot_description.startswith(GIST_DESCRIPTION_PREFIX)
+                and snapshot.get("project_name") == project_name)
+
+    chosen = next((slot for slot in slots if owned(slot[1], slot[2])), None)
+    chosen = chosen or next((slot for slot in slots if slot_is_free(slot[2])), None)
+    if chosen is None:
+        busy = ", ".join(f"{gist[:8]} ({snapshot.get('project_name', '?')})"
+                         for gist, _, snapshot in slots)
+        print(f"agent-run: all status Gists in {SETTINGS_PATH} are in use: {busy}.")
+        return None
+    gist, slot_description, _ = chosen
+    if slot_description != description:
+        _gh("api", "--method", "PATCH", f"gists/{gist}", "-f", f"description={description}")
+    return gist
+
+
 def ensure_status_gist(host: str, folder: str) -> str:
-    """Return the secret status Gist for this host and folder, creating it once."""
+    """Return a status Gist for this host and folder.
+
+    Prefers the Gist pool from the local settings; otherwise, or when every
+    pool Gist is busy, reuses or creates a secret Gist for this project and
+    adds it to the pool.
+    """
+    pool = status_gist_pool()
+    if pool:
+        chosen = choose_pool_gist(pool, host, folder)
+        if chosen:
+            return chosen
+        print("agent-run: using a separate status Gist for this project.")
     description = f"{GIST_DESCRIPTION_PREFIX}{host}:{folder}"
     listing = _gh("api", "--paginate", "gists", "--jq", ".[] | {id, description}")
-    for line in listing.splitlines():
-        gist = json.loads(line)
-        if gist["description"] == description:
-            return gist["id"]
-    url = _gh(
-        "gist", "create", "--desc", description, "--filename", "status.json", "-",
-        input_text="{}\n",
+    gist = next(
+        (entry["id"] for entry in map(json.loads, listing.splitlines())
+         if entry["description"] == description),
+        None,
     )
-    return url.rstrip("/").rsplit("/", 1)[-1]
+    if gist is None:
+        url = _gh(
+            "gist", "create", "--desc", description, "--filename", "status.json", "-",
+            input_text="{}\n",
+        )
+        gist = url.rstrip("/").rsplit("/", 1)[-1]
+    add_to_pool(gist)
+    return gist
 
 
 def sync_install(host: str, remote_version: str) -> None:
@@ -297,6 +410,7 @@ def launch(host: str, folder: str, runner_arguments: Sequence[str], *,
         print(f"Status Gist: https://gist.github.com/{status_gist}")
         if os.environ.get(DASHBOARD_URL_ENV):
             print(f"Dashboard: {os.environ[DASHBOARD_URL_ENV]}?gist={status_gist}")
+        print("Watch all runs locally with: agent-run dashboard")
 
     name = session_name(remote_folder)
     command = shlex.join(["agent-run", ".", *arguments])

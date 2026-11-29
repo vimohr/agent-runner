@@ -28,8 +28,8 @@ th, td { padding:.7rem .65rem .7rem 0; text-align:left; border-bottom:1px solid 
 th,.muted { color:#465e69 }
 .scroll { overflow-x:auto }
 #log-tail { background:#f3f6f7; padding:1rem; border-radius:.35rem; white-space:pre-wrap; overflow-wrap:anywhere; max-height:24rem; overflow:auto; margin:0 }
-input, button { font:inherit; border-radius:.35rem; padding:.65rem .9rem }
-input { border:1px solid #82959c; width:min(100%,25rem) }
+input, button, select { font:inherit; border-radius:.35rem; padding:.65rem .9rem }
+input, select { border:1px solid #82959c; width:min(100%,25rem); background:white; color:inherit }
 label { display:block; margin-bottom:.5rem }
 button { background:#173c46; border:1px solid #173c46; color:white; cursor:pointer }
 [hidden] { display:none !important }
@@ -68,6 +68,7 @@ button { background:#173c46; border:1px solid #173c46; color:white; cursor:point
 <input id="gist" name="gist" placeholder="GitHub Gist ID" pattern="[a-fA-F0-9]{5,64}" required>
 <button>Open run</button>
 </form>
+<div id="picker" hidden><label for="run">Run</label><select id="run"></select></div>
 <p class="muted" id="notice" role="status"></p>
 <div id="monitor" hidden>
 <section class="hero">
@@ -91,7 +92,11 @@ button { background:#173c46; border:1px solid #173c46; color:white; cursor:point
 "use strict";
 const el = id => document.getElementById(id);
 const local = JSON.parse(el("snapshot").textContent);
-const gist = new URLSearchParams(location.search).get("gist");
+let gist = new URLSearchParams(location.search).get("gist");
+// Set when `agent-run dashboard` serves the page from the local Gist pool.
+const server = document.querySelector('meta[name="agent-run-server"]') !== null;
+const refreshSeconds = server ? 30 : 120;
+let refreshTimer;
 const pageURL = new URL(location.href);
 const widgetView = pageURL.searchParams.get("view") === "widget" && /^[a-f\d]{5,64}$/i.test(gist || "");
 if (widgetView) {
@@ -137,22 +142,76 @@ function render(data) {
   el("monitor").hidden = false;
   el("full-dashboard").hidden = !widgetView;
 }
+async function fetchJSON(url) {
+  const response = await fetch(url, {cache:"no-store"});
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw Error(body.error || "HTTP " + response.status + ".");
+  return body;
+}
+async function readStatus() {
+  if (server) return fetchJSON("/api/status/" + gist);
+  const file = (await fetchJSON("https://api.github.com/gists/" + gist)).files["status.json"];
+  if (!file) throw Error("This Gist has no status.json yet.");
+  return JSON.parse(file.content);
+}
 async function refresh() {
+  clearTimeout(refreshTimer);
+  const interval = server ? "every 30 seconds" : "every two minutes";
   try {
-    const response = await fetch("https://api.github.com/gists/" + gist, {cache:"no-store"});
-    if (!response.ok) throw Error("GitHub returned HTTP " + response.status + ".");
-    const file = (await response.json()).files["status.json"];
-    if (!file) throw Error("This Gist has no status.json yet.");
-    render(JSON.parse(file.content));
-    el("notice").textContent = widgetView ? "" : "Checking GitHub every two minutes.";
+    render(await readStatus());
+    el("notice").textContent = widgetView ? "" : "Checking GitHub " + interval + ".";
   } catch (error) {
-    el("notice").textContent = "Could not refresh run status. " + error.message + " Retrying in two minutes.";
+    el("notice").textContent = "Could not refresh run status. " + error.message + " Retrying " + interval + ".";
   } finally {
-    setTimeout(refresh, 120000);
+    refreshTimer = setTimeout(refresh, refreshSeconds * 1000);
   }
 }
+function runLabel(run) {
+  const host = run.location ? " · " + run.location.split(":")[0] : "";
+  if (run.error) return run.id.slice(0, 8) + " · unreadable";
+  return (run.project || "Unused") + " · " + (run.status || "no runs yet") + host;
+}
+function selectRun(id) {
+  gist = id;
+  const params = new URLSearchParams(location.search);
+  params.set("gist", id);
+  history.replaceState(null, "", "?" + params);
+  el("monitor").hidden = true;
+  lastSnapshot = undefined;
+  el("notice").textContent = "Loading run status…";
+  refresh();
+}
+async function loadRuns() {
+  try {
+    const runs = await fetchJSON("/api/runs");
+    if (!runs.length) {
+      el("notice").textContent = "No status Gists in ~/.config/agent-run/settings.json yet. "
+        + "agent-run --ssh adds each Gist it creates.";
+      return;
+    }
+    const first = !gist;
+    if (!runs.some(run => run.id === gist)) {
+      gist = (runs.find(run => run.status === "Running") || runs[0]).id;
+    }
+    el("run").replaceChildren(...runs.map(run => {
+      const option = new Option(runLabel(run), run.id, false, run.id === gist);
+      option.title = run.error || run.location || "";
+      return option;
+    }));
+    if (first || el("monitor").hidden) selectRun(gist);
+  } catch (error) {
+    el("notice").textContent = "Could not list runs. " + error.message;
+  } finally {
+    setTimeout(loadRuns, 60000);
+  }
+}
+el("run").addEventListener("change", event => selectRun(event.target.value));
 setInterval(updateStatus, 30000);
-if (gist || !local) {
+if (server) {
+  el("picker").hidden = widgetView;
+  el("notice").textContent = "Loading runs…";
+  loadRuns();
+} else if (gist || !local) {
   el("source").hidden = false;
   el("gist").value = gist || "";
   if (gist && /^[a-f\d]{5,64}$/i.test(gist)) {

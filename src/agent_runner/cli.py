@@ -16,7 +16,7 @@ import sys
 import tempfile
 from typing import Optional, Sequence
 
-from . import editing, orchestrator, project, remote
+from . import editing, orchestrator, project, remote, server
 from .install import version_string
 from .config import (
     ConfigurationError,
@@ -472,6 +472,22 @@ def update_main(argv: Sequence[str]) -> int:
     return 0
 
 
+def dashboard_main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="agent-run dashboard",
+        description="Show the runs of all status Gists in ~/.config/agent-run/settings.json "
+                    "on a local web page.",
+    )
+    parser.add_argument("--port", type=int, default=8765, help="local port (default: 8765)")
+    parser.add_argument("--no-browser", action="store_true", help="do not open a browser")
+    args = parser.parse_args(argv)
+    try:
+        return server.serve(args.port, open_browser=not args.no_browser)
+    except (RuntimeError, OSError) as error:
+        print(f"agent-run: {error}", file=sys.stderr)
+        return 1
+
+
 def missing_brief(folder: Path, paper: bool) -> Optional[str]:
     """Offer to write TASK.md; return an error when the run cannot start."""
     if find_task(folder) or (paper and find_existing_pdf(folder)):
@@ -510,6 +526,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return init_main(argv[1:])
     if argv[:1] == ["update"]:
         return update_main(argv[1:])
+    if argv[:1] == ["dashboard"]:
+        return dashboard_main(argv[1:])
 
     parser = build_parser()
     args = parser.parse_args(argv)

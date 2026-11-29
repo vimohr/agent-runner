@@ -11,6 +11,21 @@ from unittest.mock import patch
 from agent_runner import cli, dashboard, remote
 
 
+_settings = None
+
+
+def setUpModule():
+    # Keep pool updates away from the real ~/.config/agent-run/settings.json.
+    global _settings
+    directory = tempfile.mkdtemp()
+    _settings = patch.object(remote, "_settings_file", return_value=Path(directory) / "settings.json")
+    _settings.start()
+
+
+def tearDownModule():
+    _settings.stop()
+
+
 class SessionNameTests(unittest.TestCase):
     def test_session_is_named_after_project_folder(self):
         self.assertEqual(
@@ -67,12 +82,14 @@ class StatusGistTests(unittest.TestCase):
             {"id": "aaa111", "description": "notes"},
             {"id": "bbb222", "description": "agent-run status: cluster:/scratch/project"},
         ))
-        with patch.object(remote, "_gh", return_value=listing) as gh:
+        with patch.object(remote, "status_gist_pool", return_value=[]), \
+                patch.object(remote, "_gh", return_value=listing) as gh:
             self.assertEqual(remote.ensure_status_gist("cluster", "/scratch/project"), "bbb222")
         self.assertEqual(gh.call_count, 1)
 
     def test_missing_gist_is_created_secret(self):
-        with patch.object(remote, "_gh", side_effect=["", "https://gist.github.com/user/ccc333"]) as gh:
+        with patch.object(remote, "status_gist_pool", return_value=[]), \
+                patch.object(remote, "_gh", side_effect=["", "https://gist.github.com/user/ccc333"]) as gh:
             self.assertEqual(remote.ensure_status_gist("cluster", "/scratch/project"), "ccc333")
         create = gh.call_args.args
         self.assertEqual(create[:2], ("gist", "create"))
@@ -90,6 +107,110 @@ class StatusGistTests(unittest.TestCase):
                 self.assertEqual(dashboard.gist_token(), "file-token")
             with patch.dict(os.environ, {dashboard.GIST_TOKEN_ENV: "env-token"}):
                 self.assertEqual(dashboard.gist_token(), "env-token")
+
+
+class GistPoolTests(unittest.TestCase):
+    NOW = "2026-11-29T16:00:00+00:00"
+
+    @classmethod
+    def snapshot(cls, project, status, updated=None, heartbeat=30):
+        return {
+            "project_name": project, "updated": updated or cls.NOW,
+            "heartbeat_seconds": heartbeat,
+            "events": [{"status": "Running"}, {"status": status}],
+        }
+
+    def choose(self, slots, folder="/scratch/hh"):
+        """Run the pool choice against fake Gists; return (choice, PATCH calls)."""
+        patches = []
+
+        def gh(*args, input_text=None):
+            if "--method" in args:
+                patches.append(args)
+                return ""
+            gist = args[1].split("/", 1)[1]
+            description, snapshot = slots[gist]
+            return json.dumps([description, json.dumps(snapshot) if snapshot is not None else ""])
+
+        real_datetime = remote.datetime
+        with patch.object(remote, "_gh", side_effect=gh), \
+                patch.object(remote, "datetime") as clock, \
+                patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            clock.now.return_value = real_datetime.fromisoformat(self.NOW)
+            clock.fromisoformat = real_datetime.fromisoformat
+            choice = remote.choose_pool_gist(list(slots), "cluster", folder)
+        return choice, patches, stdout.getvalue()
+
+    def test_this_projects_slot_is_reused_even_while_running(self):
+        slots = {
+            "aaa111": ("", None),
+            "bbb222": ("agent-run status: cluster:/scratch/hh", self.snapshot("hh", "Running")),
+        }
+        choice, patches, _ = self.choose(slots)
+        self.assertEqual(choice, "bbb222")
+        self.assertEqual(patches, [])
+
+    def test_hand_made_gist_is_matched_by_project_name_and_labelled(self):
+        slots = {"aaa111": ("", self.snapshot("hh", "Accepted"))}
+        choice, patches, _ = self.choose(slots)
+        self.assertEqual(choice, "aaa111")
+        self.assertIn("description=agent-run status: cluster:/scratch/hh", patches[0])
+
+    def test_busy_slots_are_skipped_for_a_free_or_stale_one(self):
+        slots = {
+            "aaa111": ("agent-run status: cluster:/scratch/other", self.snapshot("other", "Running")),
+            "bbb222": ("agent-run status: cluster:/scratch/old",
+                       self.snapshot("old", "Running", updated="2026-11-29T15:00:00+00:00")),
+        }
+        choice, patches, _ = self.choose(slots)
+        self.assertEqual(choice, "bbb222")
+        self.assertIn("description=agent-run status: cluster:/scratch/hh", patches[0])
+
+    def test_slow_heartbeat_keeps_a_quiet_run_busy(self):
+        quiet = self.snapshot("other", "Running", updated="2026-11-29T15:00:00+00:00", heartbeat=3600)
+        self.assertFalse(remote.slot_is_free(quiet, remote.datetime.fromisoformat(self.NOW)))
+
+    def test_all_busy_returns_none_and_names_the_holders(self):
+        slots = {"aaa111": ("agent-run status: cluster:/scratch/other", self.snapshot("other", "Running"))}
+        choice, patches, output = self.choose(slots)
+        self.assertIsNone(choice)
+        self.assertEqual(patches, [])
+        self.assertIn("aaa111 (other)", output)
+
+    def test_created_gist_is_added_to_the_pool_and_other_settings_kept(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            settings = Path(temporary) / "config" / "settings.json"
+            gh = ["", "https://gist.github.com/user/ddd444"]
+            with patch.object(remote, "_settings_file", return_value=settings), \
+                    patch.object(remote, "_gh", side_effect=gh), \
+                    patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                self.assertEqual(remote.ensure_status_gist("cluster", "/scratch/hh"), "ddd444")
+                self.assertEqual(json.loads(settings.read_text()), {"status_gists": ["ddd444"]})
+                settings.write_text('{"theme": "dark", "status_gists": ["aaa111"]}')
+                remote.add_to_pool("eee555")
+                remote.add_to_pool("eee555")
+            self.assertEqual(json.loads(settings.read_text()),
+                             {"theme": "dark", "status_gists": ["aaa111", "eee555"]})
+            self.assertIn("Added status Gist ddd444", stdout.getvalue())
+
+    def test_busy_pool_falls_back_to_project_gist(self):
+        with patch.object(remote, "status_gist_pool", return_value=["aaa111"]), \
+                patch.object(remote, "choose_pool_gist", return_value=None), \
+                patch.object(remote, "_gh", return_value=json.dumps(
+                    {"id": "ccc333", "description": "agent-run status: cluster:/scratch/hh"})), \
+                patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(remote.ensure_status_gist("cluster", "/scratch/hh"), "ccc333")
+
+    def test_pool_is_read_from_settings_and_validated(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            settings = Path(temporary) / "settings.json"
+            with patch.object(remote, "_settings_file", return_value=settings):
+                self.assertEqual(remote.status_gist_pool(), [])
+                settings.write_text('{"status_gists": ["d354c2f2", "abc123"]}')
+                self.assertEqual(remote.status_gist_pool(), ["d354c2f2", "abc123"])
+                settings.write_text('{"status_gists": ["not a gist"]}')
+                with self.assertRaisesRegex(RuntimeError, "list of Gist IDs"):
+                    remote.status_gist_pool()
 
 
 class LaunchTests(unittest.TestCase):

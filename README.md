@@ -161,6 +161,37 @@ pass `--status-gist GIST_ID` from a machine without `gh`. An explicit
 when `gh` is available. Set
 `AGENT_RUN_DASHBOARD_URL` to your hosted dashboard to print a direct link.
 
+To reuse a fixed set of dashboards, for example bookmarked pages or widgets,
+list their Gist IDs on your machine in `~/.config/agent-run/settings.json`:
+
+```json
+{"status_gists": ["d354c2f2339196ac210b28651b5767c0", "SECOND_GIST_ID"]}
+```
+
+Without `--status-gist`, the command then takes the pool Gist that already
+belongs to the project: its description is `agent-run status: HOST:/folder`, or,
+for a Gist without such a description, its feed shows the project's folder name.
+Otherwise it takes a free Gist and sets its description to the project. A Gist
+is free unless its last status is `Running` and it was updated within the last
+30 minutes (or three heartbeat intervals, if longer), so the Gist of a killed
+run becomes available again. If every pool Gist is busy, the command names the
+projects holding them, creates a Gist for the project, and appends it to
+`status_gists` so that later runs can recycle it. A Gist the command creates
+without a configured pool starts the pool the same way.
+
+To watch every run in the pool on one page, start the local dashboard:
+
+```sh
+agent-run dashboard            # opens http://127.0.0.1:8765/
+agent-run dashboard --port 9000 --no-browser
+```
+
+It reads `~/.config/agent-run/settings.json` on each refresh, fetches the Gists
+through your authenticated `gh`, and offers a selector labelled with each Gist's
+current project, status, and host. The page refreshes the selected run every 30
+seconds. The server listens only on `127.0.0.1`, serves only Gists in the pool,
+and stops with Ctrl-C.
+
 After an interruption, rerun the same command. The runner saves the pending
 mode, round, pending turn and selected PDF path in `.agent-run/workflow.json`.
 Resume with the same mode. An interrupted turn

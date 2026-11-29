@@ -382,8 +382,22 @@ class ConfigurationTests(unittest.TestCase):
                 orchestrator.run_reviewer(3)
             command = run.call_args.args[0]
             self.assertEqual(command[:-1], ["external-referee", "--strict"])
-            self.assertIn("Physical Review family", command[-1])
+            self.assertIn("Target journal: Physical Review Research.", command[-1])
             self.assertTrue(command[-1].endswith("Read paper.pdf\n"))
+
+    def test_research_mode_defaults_to_prr_unless_brief_names_a_journal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "TASK.md").write_text("Question")
+            with patch.object(orchestrator, "ROOT", folder):
+                research = orchestrator.journal_instruction(DEFAULT_JOURNAL)
+                paper = orchestrator.journal_instruction(DEFAULT_JOURNAL, paper_mode=True)
+                named = orchestrator.journal_instruction("Nature Physics")
+            self.assertIn("If it names a target journal", research)
+            self.assertIn("Otherwise, target Physical Review Research", research)
+            self.assertIn("Target journal: Physical Review Research.", paper)
+            self.assertIn("Target journal: Nature Physics.", named)
+            self.assertNotIn("Physical Review Research", named)
 
     def test_fixed_prompt_is_appended_to_configured_command(self):
         commands = AgentCommands(

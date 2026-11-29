@@ -13,6 +13,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 from typing import Optional, Sequence
 
 from . import editing, orchestrator, project, remote
@@ -28,6 +29,10 @@ from .documents import find_existing_pdf, find_task
 
 
 BRANCH_NAME = "agent"
+# Mail servers commonly reject messages above 20-25 MB after encoding.
+MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
+# Ghostscript presets from mild (150 dpi images) to strong (72 dpi).
+PDF_COMPRESSION_SETTINGS = ("ebook", "screen")
 
 
 def positive_number(value: str) -> float:
@@ -105,19 +110,65 @@ def check_email_delivery() -> None:
         local_mail_transport()
 
 
+def compress_pdf(pdf: Path, directory: Path) -> Optional[Path]:
+    """Return a Ghostscript copy of ``pdf`` within the attachment limit, if any."""
+    gs = shutil.which("gs")
+    if gs is None:
+        raise RuntimeError("Ghostscript (gs) is not available to compress it")
+    output = directory / f"{pdf.stem}-compressed.pdf"
+    for setting in PDF_COMPRESSION_SETTINGS:
+        try:
+            subprocess.run(
+                [gs, "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER", "-sDEVICE=pdfwrite",
+                 "-dCompatibilityLevel=1.5", f"-dPDFSETTINGS=/{setting}",
+                 f"-sOutputFile={output}", str(pdf)],
+                check=True, capture_output=True, timeout=300,
+            )
+        except subprocess.CalledProcessError as error:
+            detail = error.stderr.decode(errors="replace").strip()
+            raise RuntimeError(f"Ghostscript failed: {detail or error.returncode}") from error
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("Ghostscript timed out") from error
+        if output.stat().st_size <= MAX_ATTACHMENT_BYTES:
+            return output
+    return None
+
+
+def completion_attachment(pdf: Path, directory: Path) -> tuple[Optional[Path], str]:
+    """Choose the PDF to attach and the sentence that explains the choice."""
+    if not pdf.is_file():
+        return None, ""
+    if pdf.stat().st_size <= MAX_ATTACHMENT_BYTES:
+        return pdf, ""
+    limit = f"The PDF is larger than {MAX_ATTACHMENT_BYTES // 2**20} MB"
+    try:
+        compressed = compress_pdf(pdf, directory)
+    except RuntimeError as error:
+        # The notification matters more than the attachment; say why it is missing.
+        return None, f"{limit} and is not attached: {error}.\n"
+    if compressed is None:
+        return None, f"{limit} and stays too large after compression, so it is not attached.\n"
+    return compressed, f"{limit}; a compressed copy with downsampled images is attached.\n"
+
+
 def send_completion_email(recipient: str, folder: Path, mode: str = "paper") -> None:
     research = "The supervisor approved the investigation for writing.\n" if mode == "research" else ""
-    send_notification_email(
-        recipient,
-        subject=f"agent-run {mode} completed: {folder.name}",
-        body=(
-            f"{research}"
-            "The supervisor marked the paper READY and the external reviewer accepted it.\n\n"
-            f"Project: {folder}\n"
-            f"PDF: {orchestrator.select_pdf(folder)}\n"
-            f"Dashboard: {folder / '.agent-run' / 'dashboard.html'}\n"
-        ),
-    )
+    pdf = orchestrator.select_pdf(folder)
+    with tempfile.TemporaryDirectory(prefix="agent-run-") as temporary:
+        attachment, size_note = completion_attachment(pdf, Path(temporary))
+        send_notification_email(
+            recipient,
+            subject=f"agent-run {mode} completed: {folder.name}",
+            body=(
+                f"{research}"
+                "The supervisor marked the paper READY and the external reviewer accepted it.\n\n"
+                f"Project: {folder}\n"
+                f"PDF: {pdf}\n"
+                f"{size_note}"
+                f"Dashboard: {folder / '.agent-run' / 'dashboard.html'}\n"
+            ),
+            attachment=attachment,
+        )
 
 
 def send_failure_email(recipient: str, folder: Path, reason: str, mode: str = "paper") -> None:
@@ -136,15 +187,24 @@ def send_failure_email(recipient: str, folder: Path, reason: str, mode: str = "p
 
 
 def send_notification_email(
-    recipient: str, *, subject: str, body: str,
+    recipient: str, *, subject: str, body: str, attachment: Optional[Path] = None,
 ) -> None:
     settings = smtp_settings()
+    transport, command = ("smtp", "") if settings else local_mail_transport()
+    if attachment is not None and transport not in ("smtp", "sendmail"):
+        body += f"\nThe PDF is not attached because {transport} cannot send attachments.\n"
+        attachment = None
 
     message = EmailMessage()
     message["From"] = settings[3] if settings else f"agent-run@{socket.getfqdn()}"
     message["To"] = recipient
     message["Subject"] = subject
     message.set_content(body)
+    if attachment is not None:
+        message.add_attachment(
+            attachment.read_bytes(), maintype="application", subtype="pdf",
+            filename=attachment.name,
+        )
     if settings:
         host, port, security, _, username, password = settings
         try:
@@ -159,7 +219,6 @@ def send_notification_email(
             raise RuntimeError(f"notification email failed: {error}") from error
         return
 
-    transport, command = local_mail_transport()
     if transport == "sendmail":
         arguments = [command, "-t", "-i"]
         content = message.as_bytes()
@@ -367,23 +426,38 @@ def update_main(argv: Sequence[str]) -> int:
         description="Revise the task brief and agent settings; a running runner "
                     "applies them from its next agent turn.",
     )
-    parser.add_argument("folder", type=Path, help="local project folder")
+    parser.add_argument("folder", nargs="?", help="project folder (or use --folder)")
+    parser.add_argument("--folder", dest="folder_option", metavar="PATH",
+                        help="project folder; with --ssh, a path on the remote host")
+    parser.add_argument("--ssh", metavar="HOST",
+                        help="edit the files of a project on HOST in a local editor")
     args = parser.parse_args(argv)
-    folder = args.folder.expanduser()
-    if not folder.is_dir():
-        parser.error(f"not a directory: {folder}")
+    if args.folder and args.folder_option:
+        parser.error("give the project folder either as an argument or with --folder")
+    folder_argument = args.folder or args.folder_option
+    if not folder_argument:
+        parser.error("the project folder is required")
     if not editing.interactive():
         parser.error("update needs an interactive terminal")
     try:
-        edit_project(folder)
-        settings = project.remote_settings(folder)
-        if settings is not None:
-            host, remote_folder = settings["ssh"], settings["folder"]
-            if remote.push_specs(host, remote_folder, folder):
-                print(f"Uploaded the task and agent settings to {host}:{remote_folder}.")
-            else:
-                print(f"{host}:{remote_folder} does not exist yet; "
-                      f"the files are uploaded on the next launch.")
+        if args.ssh:
+            changed = remote.edit_remote_specs(args.ssh, folder_argument, edit_project)
+            location = f"{args.ssh}:{folder_argument}"
+            print(f"Uploaded {', '.join(changed)} to {location}." if changed
+                  else f"No changes; nothing uploaded to {location}.")
+        else:
+            folder = Path(folder_argument).expanduser()
+            if not folder.is_dir():
+                parser.error(f"not a directory: {folder}")
+            edit_project(folder)
+            settings = project.remote_settings(folder)
+            if settings is not None:
+                host, remote_folder = settings["ssh"], settings["folder"]
+                if remote.push_specs(host, remote_folder, folder):
+                    print(f"Uploaded the task and agent settings to {host}:{remote_folder}.")
+                else:
+                    print(f"{host}:{remote_folder} does not exist yet; "
+                          f"the files are uploaded on the next launch.")
     except editing.EditCancelled as error:
         print(f"agent-run: {error}", file=sys.stderr)
         return 1

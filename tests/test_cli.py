@@ -1,6 +1,6 @@
 import json
 import io
-from email import message_from_bytes
+from email import message_from_bytes, policy
 import subprocess
 import tempfile
 import unittest
@@ -151,6 +151,91 @@ class AgentRunTests(unittest.TestCase):
             self.assertIn("To: reader@example.com", message)
             self.assertIn("the external reviewer accepted it.", message)
             self.assertIn(str(folder / "paper.pdf"), message)
+            parsed = message_from_bytes(run.call_args.kwargs["input"], policy=policy.default)
+            attachments = list(parsed.iter_attachments())
+            self.assertEqual([part.get_filename() for part in attachments], ["paper.pdf"])
+            self.assertEqual(attachments[0].get_content_type(), "application/pdf")
+            self.assertEqual(attachments[0].get_payload(decode=True), b"pdf")
+
+    @staticmethod
+    def fake_gs(directory, sizes):
+        """Install a gs that writes outputs of the given sizes per preset."""
+        script = directory / "gs"
+        script.write_text(
+            "#!/bin/sh\n"
+            "for arg; do case $arg in -sOutputFile=*) out=${arg#-sOutputFile=};; "
+            "-dPDFSETTINGS=*) preset=${arg#-dPDFSETTINGS=/};; esac; done\n"
+            + "".join(
+                f'[ "$preset" = {preset} ] && head -c {size} /dev/zero > "$out"\n'
+                for preset, size in sizes.items()
+            )
+            + "exit 0\n"
+        )
+        script.chmod(0o755)
+        return str(script)
+
+    def test_oversized_pdf_is_compressed_with_the_mildest_fitting_preset(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            pdf = root / "paper.pdf"
+            pdf.write_bytes(b"x" * 100)
+            gs = self.fake_gs(root, {"ebook": 60, "screen": 20})
+            with patch.object(cli, "MAX_ATTACHMENT_BYTES", 50), \
+                    patch.object(cli.shutil, "which", return_value=gs):
+                attachment, note = cli.completion_attachment(pdf, root)
+            self.assertEqual(attachment.name, "paper-compressed.pdf")
+            self.assertEqual(attachment.stat().st_size, 20)
+            self.assertIn("compressed copy", note)
+            with patch.object(cli, "MAX_ATTACHMENT_BYTES", 10), \
+                    patch.object(cli.shutil, "which", return_value=gs):
+                attachment, note = cli.completion_attachment(pdf, root)
+            self.assertIsNone(attachment)
+            self.assertIn("too large after compression", note)
+
+    def test_compression_problems_are_explained_not_raised(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            pdf = root / "paper.pdf"
+            pdf.write_bytes(b"x" * 100)
+            failing = root / "gs"
+            failing.write_text("#!/bin/sh\necho 'broken pdf' >&2\nexit 1\n")
+            failing.chmod(0o755)
+            for which, message in ((None, "gs) is not available"), (str(failing), "broken pdf")):
+                with self.subTest(which=which), \
+                        patch.object(cli, "MAX_ATTACHMENT_BYTES", 50), \
+                        patch.object(cli.shutil, "which", return_value=which):
+                    attachment, note = cli.completion_attachment(pdf, root)
+                self.assertIsNone(attachment)
+                self.assertIn(message, note)
+
+    def test_completion_email_skips_oversized_pdf(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "paper.pdf").write_bytes(b"large pdf")
+            with patch.dict(cli.os.environ, {}, clear=True), \
+                    patch.object(cli, "MAX_ATTACHMENT_BYTES", 4), \
+                    patch.object(cli, "compress_pdf", return_value=None), \
+                    patch.object(cli, "local_mail_transport", return_value=("sendmail", "/usr/sbin/sendmail")), \
+                    patch.object(cli.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                cli.send_completion_email("reader@example.com", folder)
+            parsed = message_from_bytes(run.call_args.kwargs["input"], policy=policy.default)
+            self.assertEqual(list(parsed.iter_attachments()), [])
+            self.assertIn("is not attached", parsed.get_content())
+
+    def test_mail_command_explains_missing_attachment(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "paper.pdf").write_bytes(b"pdf")
+            with patch.dict(cli.os.environ, {}, clear=True), \
+                    patch.object(cli, "local_mail_transport", return_value=("mail", "/usr/bin/mail")), \
+                    patch.object(cli.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                run.return_value.stderr = b""
+                cli.send_completion_email("reader@example.com", folder)
+            body = run.call_args.kwargs["input"].decode()
+            self.assertIn("not attached because mail cannot send attachments", body)
+            self.assertNotIn("Content-Type", body)
 
     def test_failure_email_includes_reason_and_log_path(self):
         with tempfile.TemporaryDirectory() as temporary:

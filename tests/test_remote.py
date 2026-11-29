@@ -2,6 +2,7 @@ import io
 import json
 import os
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -195,6 +196,88 @@ class SyncInstallTests(unittest.TestCase):
             self.assertEqual(remote.install.version_string().split()[-1], "(b800f7f12345)")
         self.assertEqual(remote.install.reported_commit("agent-run 0.7.4 (b800f7f12345)"), "b800f7f12345")
         self.assertIsNone(remote.install.reported_commit("agent-run 0.7.3"))
+
+
+class RemoteUpdateTests(unittest.TestCase):
+    CONFIG = '{\n  "journal": "",\n  "researcher": ["codex", "exec"],\n  "supervisor": "claude -p"\n}\n'
+
+    @staticmethod
+    def tar_of(files):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w") as tar:
+            for name, data in files.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        return buffer.getvalue()
+
+    def run_update(self, fetched, edit):
+        calls = []
+
+        def ssh(host, script, *args, input_data=None, binary=False, **kwargs):
+            calls.append((script, args, input_data))
+            if script == remote.RESOLVE_FOLDER:
+                return subprocess.CompletedProcess([], 0, stdout="agent-run 0.7.4\nexisting\n/scratch/p\n", stderr="")
+            if script == remote.FETCH_SPECS:
+                return subprocess.CompletedProcess([], 0, stdout=fetched, stderr="")
+            return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+
+        with patch.object(remote, "_ssh", side_effect=ssh):
+            changed = remote.edit_remote_specs("cluster", "~/p", edit)
+        return changed, calls
+
+    def test_only_changed_files_are_uploaded_verbatim(self):
+        fetched = self.tar_of({"TASK.md": b"Question\n", "agent-run.json": self.CONFIG.encode()})
+
+        def edit(directory):
+            config = directory / "agent-run.json"
+            config.write_text(config.read_text().replace('"journal": ""', '"journal": "Physical Review Research"'))
+
+        changed, calls = self.run_update(fetched, edit)
+        self.assertEqual(changed, ["agent-run.json"])
+        extract = [call for call in calls if call[0] == remote.EXTRACT]
+        self.assertEqual(len(extract), 1)
+        self.assertEqual(extract[0][1], ("/scratch/p",))
+        with tarfile.open(fileobj=io.BytesIO(extract[0][2])) as tar:
+            self.assertEqual(tar.getnames(), ["agent-run.json"])
+            uploaded = tar.extractfile("agent-run.json").read().decode()
+        # The compact layout of the remote file is kept.
+        self.assertEqual(uploaded, self.CONFIG.replace('"journal": ""', '"journal": "Physical Review Research"'))
+
+    def test_no_changes_upload_nothing(self):
+        fetched = self.tar_of({"TASK.md": b"Question\n"})
+        changed, calls = self.run_update(fetched, lambda directory: None)
+        self.assertEqual(changed, [])
+        self.assertNotIn(remote.EXTRACT, [call[0] for call in calls])
+
+    def test_unexpected_files_are_refused(self):
+        fetched = self.tar_of({"../evil": b"x"})
+        with self.assertRaisesRegex(RuntimeError, "unexpected file"):
+            self.run_update(fetched, lambda directory: None)
+
+    def test_update_dispatches_remote_folder(self):
+        with patch.object(cli.editing, "interactive", return_value=True), \
+                patch.object(cli.remote, "edit_remote_specs", return_value=["agent-run.json"]) as edit, \
+                patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            self.assertEqual(cli.main(["update", "--ssh=cluster", "--folder=/scratch/p"]), 0)
+        edit.assert_called_once_with("cluster", "/scratch/p", cli.edit_project)
+        self.assertIn("Uploaded agent-run.json to cluster:/scratch/p", stdout.getvalue())
+
+
+class FetchScriptTests(unittest.TestCase):
+    def test_fetch_prefers_uppercase_task_and_reports_empty_projects(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "agent-run.json").write_text("{}")
+            (folder / "notes.txt").write_text("not sent")
+            result = subprocess.run(
+                ["bash", "-c", remote.FETCH_SPECS, "x", str(folder)], capture_output=True,
+            )
+            with tarfile.open(fileobj=io.BytesIO(result.stdout)) as tar:
+                self.assertEqual(tar.getnames(), ["agent-run.json"])
+            (folder / "agent-run.json").unlink()
+            result = subprocess.run(["bash", "-c", remote.FETCH_SPECS, "x", str(folder)])
+            self.assertEqual(result.returncode, 6)
 
 
 class ResolveScriptTests(unittest.TestCase):

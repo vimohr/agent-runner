@@ -38,6 +38,8 @@ HEARTBEAT_SECONDS = 30.0
 STREAM_AGENT_OUTPUT = False
 DASHBOARD: Optional[RunDashboard] = None
 CAPACITY_RETRY_DELAYS = (15, 30, 60)
+# Target journal when agent-run.json names none and the brief does not either.
+STANDARD_JOURNAL = "Physical Review Research"
 
 LITERATURE_SEARCH_INSTRUCTION = (
     "On every turn, conduct your own thorough literature search before choosing work, "
@@ -428,9 +430,12 @@ def journal_instruction(journal: str, *, paper_mode: bool = False) -> str:
             return (
                 f"Use the project brief in {task.name} to determine the paper's "
                 "audience and disciplinary conventions. If it names a target journal, "
-                "consult its current official guidance.\n\n"
+                "consult its current official guidance. Otherwise, target "
+                f"{STANDARD_JOURNAL}: before starting, consult its current official "
+                "scope, author instructions, article format, and editorial criteria.\n\n"
             )
-        journal = "Physical Review style journal"
+        journal = STANDARD_JOURNAL
+    # Kept for configurations that name the former generic default explicitly.
     if journal == "Physical Review style journal":
         return (
             f"IMPORTANT — Target style: {journal}. Before starting, consult "

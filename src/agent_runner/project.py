@@ -106,13 +106,13 @@ def upload_files(folder: Path, *, new: bool) -> list[Path]:
     return specs + inputs
 
 
-def archive(folder: Path, files: list[Path]) -> bytes:
-    """Pack ``files`` relative to ``folder``, without the host-only settings."""
+def archive(folder: Path, files: list[Path], *, strip_remote: bool = True) -> bytes:
+    """Pack ``files`` relative to ``folder``, by default without host-only settings."""
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as tar:
         for path in files:
             name = path.relative_to(folder).as_posix()
-            if name == CONFIG_FILENAME:
+            if name == CONFIG_FILENAME and strip_remote:
                 contents = _read_config(folder) or {}
                 contents.pop(REMOTE_KEY, None)
                 data = (json.dumps(contents, indent=2) + "\n").encode("utf-8")

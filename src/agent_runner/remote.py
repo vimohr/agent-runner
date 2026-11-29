@@ -1,13 +1,16 @@
 """Start or resume a runner inside a named screen session on an SSH host."""
 
+import io
 import json
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import tarfile
+import tempfile
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 from . import install, project
 from .dashboard import GIST_TOKEN_PATH
@@ -35,6 +38,18 @@ pwd -P
 
 EXTRACT = 'cd -- "$1" && tar -xf -'
 
+# Same precedence as find_task: TASK.md before task.md.
+FETCH_SPECS = r'''
+cd -- "$1" || exit 3
+set --
+if [ -f TASK.md ]; then set -- TASK.md; elif [ -f task.md ]; then set -- task.md; fi
+if [ -f agent-run.json ]; then set -- "$@" agent-run.json; fi
+[ $# -gt 0 ] || exit 6
+# Keeps macOS tar from adding ._ metadata entries.
+COPYFILE_DISABLE=1 tar -cf - "$@"
+'''
+SPEC_NAMES = {"TASK.md", "task.md", project.CONFIG_FILENAME}
+
 INSTALL = r'''
 command -v uv >/dev/null || { echo "uv is not installed on $(hostname)" >&2; exit 5; }
 uv tool install --force "$1"
@@ -42,21 +57,30 @@ uv tool install --force "$1"
 
 # Attaches to a live runner, otherwise starts one in a new window of the
 # project's screen session (or a new session). Never types into a window
-# that may be running something else.
+# that may be running something else. Attaching shows the session's previous
+# window unless one is named with -p, so the runner's window gets a title of
+# at most 20 characters (screen truncates longer ones), recorded for later
+# attaches.
 LAUNCH = r'''
 cd -- "$1" || exit 3
 name=$2
 command=$3
 mkdir -p .agent-run
+window_file=.agent-run/screen-window
+title=agent-run-$(date +%H%M%S)
 if screen -ls "$name" | grep -q "[0-9][.]$name[[:space:]]"; then
     if flock -n .agent-run/workflow.lock true; then
-        screen -S "$name" -X screen bash -lc "$command; exec bash"
+        screen -S "$name" -X screen -t "$title" bash -lc "$command; exec bash"
+        echo "$title" > "$window_file"
     else
         echo "A runner is already active in $1; attaching."
+        title=$(cat "$window_file" 2>/dev/null)
     fi
 else
-    screen -dmS "$name" bash -lc "$command; exec bash"
+    screen -dmS "$name" -t "$title" bash -lc "$command; exec bash"
+    echo "$title" > "$window_file"
 fi
+if [ -n "$title" ]; then exec screen -d -r "$name" -p "$title"; fi
 exec screen -d -r "$name"
 '''
 
@@ -71,14 +95,15 @@ def session_name(folder: str) -> str:
 
 
 def _ssh(host: str, script: str, *args: str, tty: bool = False,
-         input_data: Optional[bytes] = None) -> subprocess.CompletedProcess:
+         input_data: Optional[bytes] = None, binary: bool = False) -> subprocess.CompletedProcess:
     # ssh joins its arguments into one string for the remote shell.
     remote = shlex.join(["bash", "-lc", script, "agent-run-remote", *args])
     command = ["ssh", *(["-t"] if tty else []), host, remote]
     if tty:
         return subprocess.run(command, check=False)
     result = subprocess.run(command, input=input_data, capture_output=True, check=False)
-    result.stdout = result.stdout.decode(errors="replace")
+    if not binary:
+        result.stdout = result.stdout.decode(errors="replace")
     result.stderr = result.stderr.decode(errors="replace")
     return result
 
@@ -152,6 +177,46 @@ def push_specs(host: str, folder: str, local_project: Path) -> bool:
     remote_folder = resolved.stdout.strip().splitlines()[-1]
     _upload(host, remote_folder, local_project, new=False)
     return True
+
+
+def _resolve_existing(host: str, folder: str) -> str:
+    resolved = _ssh(host, RESOLVE_FOLDER, folder, "", "")
+    if resolved.returncode == 3:
+        raise RuntimeError(f"no folder {folder} on {host}")
+    if resolved.returncode != 0:
+        raise RuntimeError(resolved.stderr.strip() or f"ssh exit {resolved.returncode}")
+    return resolved.stdout.strip().splitlines()[-1]
+
+
+def edit_remote_specs(host: str, folder: str, edit: Callable[[Path], None]) -> list[str]:
+    """Edit a remote project's task and settings locally; return uploaded names."""
+    remote_folder = _resolve_existing(host, folder)
+    fetched = _ssh(host, FETCH_SPECS, remote_folder, binary=True)
+    if fetched.returncode == 6:
+        raise RuntimeError(f"{host}:{remote_folder} has no TASK.md or agent-run.json")
+    if fetched.returncode != 0:
+        raise RuntimeError(f"could not read the project files: {fetched.stderr.strip()}")
+    with tempfile.TemporaryDirectory(prefix="agent-run-") as temporary:
+        directory = Path(temporary)
+        with tarfile.open(fileobj=io.BytesIO(fetched.stdout)) as tar:
+            for member in tar.getmembers():
+                if member.name not in SPEC_NAMES or not member.isfile():
+                    raise RuntimeError(f"unexpected file {member.name!r} from {host}")
+                (directory / member.name).write_bytes(tar.extractfile(member).read())
+        before = {path.name: path.read_bytes() for path in directory.iterdir()}
+        edit(directory)
+        changed = [
+            path for path in sorted(directory.iterdir())
+            if before.get(path.name) != path.read_bytes()
+        ]
+        if changed:
+            uploaded = _ssh(
+                host, EXTRACT, remote_folder,
+                input_data=project.archive(directory, changed, strip_remote=False),
+            )
+            if uploaded.returncode != 0:
+                raise RuntimeError(f"upload to {host}:{remote_folder} failed: {uploaded.stderr.strip()}")
+        return [path.name for path in changed]
 
 
 def launch(host: str, folder: str, runner_arguments: Sequence[str], *,

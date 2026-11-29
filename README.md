@@ -186,6 +186,14 @@ agent-run update path/to/project
 
 For a local project folder with a `remote` section, `update` also uploads both
 files to the cluster, where the running job picks them up at its next turn.
+For a project that exists only on the cluster, name the host and folder:
+
+```sh
+agent-run update --ssh=99problems --folder=/scratch/you/project
+```
+
+This downloads `TASK.md` and `agent-run.json` to a temporary folder, opens them
+in your editor with the same checks, and uploads only the files you changed.
 
 The configured command is run directly, and its configured prompt is appended
 as the final argument. Prompts can be a string or an array of lines. Arrays
@@ -241,8 +249,8 @@ the packaged investigation prompts and keep their existing writing prompts.
 
 Set `"journal"` to a title such as `"Physical Review Letters"` to have the
 writing and review agents consult its official guidance. With an empty or
-omitted field, research mode uses the brief's audience and disciplinary
-conventions. Paper mode retains the Physical Review family default.
+omitted field, the standard target is Physical Review Research. In research
+mode, a target journal named in the brief takes precedence over that standard.
 Journal instructions start at the manuscript stage.
 
 Agents are not told the current iteration or the 100-iteration safety limit.
@@ -362,7 +370,13 @@ agent-run . --email="you@example.com"
 ```
 
 Each subject identifies research or paper mode and whether the job completed
-or stopped. The email includes the local dashboard path. A failure email includes
+or stopped. The email includes the local dashboard path. The completion email
+attaches the accepted PDF. A PDF above 15 MB is compressed with Ghostscript
+(`gs`), first with 150 dpi and then with 72 dpi images, and the first copy that
+fits is attached as `paper-compressed.pdf`. If no copy fits, `gs` is missing,
+or compression fails, the email explains why the PDF is not attached.
+Attachments need `sendmail` or an SMTP relay; with only `mail` or `mailx`, the
+email notes that the PDF is not attached. A failure email includes
 the error, project path, PDF path, and agent log path. Interrupting the loop
 with Ctrl-C also sends a failure email. The runner checks mail delivery before
 starting the loop; it cannot notify if the process or host is forcibly killed

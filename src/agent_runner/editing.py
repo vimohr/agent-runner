@@ -67,7 +67,7 @@ def edit_task(folder: Path) -> Path:
         raise EditCancelled(f"{path.name} is empty; nothing was saved")
     if brief + "\n" != current:
         path.write_text(brief + "\n", encoding="utf-8")
-        print(f"Saved {path}")
+        print(f"Saved {path.name}")
     return path
 
 
@@ -90,5 +90,5 @@ def edit_config(folder: Path, validate: Callable[[Path], object] = load_agent_co
         break
     if not path.is_file() or path.read_text(encoding="utf-8") != text:
         path.write_text(text, encoding="utf-8")
-        print(f"Saved {path}")
+        print(f"Saved {path.name}")
     return path

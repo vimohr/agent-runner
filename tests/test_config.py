@@ -362,6 +362,24 @@ class ConfigurationTests(unittest.TestCase):
                 with self.assertRaises(ConfigurationError):
                     load_agent_commands(folder)
 
+    def test_phase_budgets_are_optional_and_validated(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            configuration = {"researcher": ["author"], "supervisor": ["supervisor"]}
+            path = folder / "agent-run.json"
+            path.write_text(json.dumps(configuration))
+            commands = load_agent_commands(folder)
+            self.assertEqual(
+                (commands.max_research_rounds, commands.max_revision_rounds, commands.max_reviews),
+                (150, 5, 4),
+            )
+            path.write_text(json.dumps({**configuration, "max_research_rounds": 400}))
+            self.assertEqual(load_agent_commands(folder).max_research_rounds, 400)
+            for value in (0, -1, 2.5, "10", True):
+                path.write_text(json.dumps({**configuration, "max_reviews": value}))
+                with self.assertRaisesRegex(ConfigurationError, "max_reviews"):
+                    load_agent_commands(folder)
+
     def test_custom_reviewer_command_and_prompt_are_used(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)

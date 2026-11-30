@@ -11,6 +11,12 @@ from typing import Mapping, Optional, Sequence
 CONFIG_FILENAME = "agent-run.json"
 DEFAULT_CONFIG_FILENAME = "default-agent-run.json"
 DEFAULT_JOURNAL = ""
+# Research rounds dominate a run; the manuscript gets a bounded number of turns.
+DEFAULT_BUDGETS = {
+    "max_research_rounds": 150,
+    "max_revision_rounds": 5,
+    "max_reviews": 4,
+}
 LEGACY_RESEARCHER_COMMIT_INSTRUCTION = (
     "7. When your work for this iteration is complete, commit all "
     "paper-related changes to Git with a descriptive commit message. "
@@ -41,6 +47,15 @@ class AgentCommands:
     journal: str = DEFAULT_JOURNAL
     investigation_prompt: Optional[str] = None
     investigation_supervisor_prompt: Optional[str] = None
+    max_research_rounds: int = DEFAULT_BUDGETS["max_research_rounds"]
+    max_revision_rounds: int = DEFAULT_BUDGETS["max_revision_rounds"]
+    max_reviews: int = DEFAULT_BUDGETS["max_reviews"]
+
+
+def _parse_budget(name: str, value: object) -> int:
+    if type(value) is not int or value < 1:
+        raise ConfigurationError(f"{name!r} must be a positive integer")
+    return value
 
 
 def _parse_journal(value: object) -> str:
@@ -161,11 +176,19 @@ def load_agent_commands(folder: Path) -> AgentCommands:
         ),
         reviewer_prompt=prompt("reviewer_prompt"),
         journal=_parse_journal(contents.get("journal")),
+        **{
+            name: _parse_budget(name, contents.get(name, default))
+            for name, default in DEFAULT_BUDGETS.items()
+        },
     )
 
 
+def default_command(role: str) -> tuple[str, ...]:
+    return _parse_command(role, _defaults()[role])
+
+
 def reviewer_command_for(commands: AgentCommands) -> tuple[str, ...]:
-    return commands.reviewer or _parse_command("reviewer", _defaults()["reviewer"])
+    return commands.reviewer or default_command("reviewer")
 
 
 def ensure_agent_config(folder: Path) -> tuple[Path, bool]:

@@ -1,6 +1,8 @@
 """Researcher, supervisor, and independent referee orchestration loop."""
 
 from collections import deque
+from dataclasses import asdict, dataclass
+import json
 from pathlib import Path
 import os
 import queue
@@ -28,9 +30,12 @@ ROOT = Path.cwd()
 PAPER = ROOT / "paper.pdf"
 FEEDBACK = ROOT / "feedback.md"
 REVIEWER_FEEDBACK = ROOT / "reviewer-feedback.md"
-
-# Allow some back-and-forth while still bounding a runaway review cycle.
-MAX_ITERATIONS = 100
+PLAN_FILENAME = "plan.md"
+JOBS_FILENAME = "jobs.json"
+# A recorded job that outlives this is reported to the researcher instead.
+MAX_JOB_WAIT_SECONDS = 72 * 3600
+JOB_POLL_SECONDS = 60
+PLAN_ITEM = re.compile(r"^\s*[-*] \[([ xX~])\]\s*(.*)$")
 
 COMMANDS: Optional[AgentCommands] = None
 AGENT_TIMEOUT_SECONDS: Optional[float] = None
@@ -60,6 +65,70 @@ SCRATCH_INSTRUCTION = (
     "$TMPDIR is deleted when your turn ends, so save anything you need to keep "
     "in the project."
 )
+
+
+RESEARCH_PACE_INSTRUCTION = (
+    "There is no deadline. The goal is a thorough and correct answer to the brief, "
+    "not a quick result. Take one step of the research plan per turn and do it "
+    "properly: validate methods on cases with known answers, check convergence in "
+    "system size, sampling, and optimization where relevant, and look for evidence "
+    "that would change the conclusion. Prefer one well-validated step over several "
+    "hasty ones, and do not narrow the question to make it easier to finish.\n"
+    "Run calculations that take longer than about 30 minutes in the background so "
+    "that they survive the end of your turn, for example "
+    "`setsid nohup <command> > <log> 2>&1 &`. Keep their outputs and logs in the "
+    "project, never under $TMPDIR. Record each job in jobs.json as a JSON list of "
+    'objects with "pid", "description", "log", and "wait" (true when your next step '
+    "needs the result), then end your turn. Before your next turn the runner waits "
+    "until every job marked wait has exited. Remove a job from jobs.json once you "
+    "have read its results. Respect the resource limits in the brief."
+)
+
+PLAN_INSTRUCTION = (
+    f"You own {PLAN_FILENAME}, the research plan. If it does not exist, create it "
+    "from the brief: the research questions needed to reach the brief's main goal, "
+    "each broken into concrete milestones such as literature review, benchmarks "
+    "against known results, method development, convergence tests, production "
+    "calculations, and analysis. Write every milestone as a checklist item: "
+    "'- [ ]' open, '- [x]' done with a pointer to its evidence in research.md, or "
+    "'- [~]' not achievable with the reason. Update the plan every turn.\n"
+    "Keep the work aimed at the brief's main goal. If it has drifted to a narrow "
+    "sub-question that does not advance that goal, redirect it. Mark an item done "
+    "only when its result is validated and converged, and ask for benchmarks, "
+    "ablations, and convergence evidence where they are missing. There is no "
+    "deadline, so do not end the research early for want of time.\n"
+    "Use STATUS: WRITE only when every item is done or marked not achievable, either "
+    "because the questions are answered or because you judge that further progress "
+    "cannot realistically be achieved with the available methods and resources. "
+    "Otherwise use STATUS: CONTINUE and name the item to work on next. Jobs listed "
+    f"in {JOBS_FILENAME} may still be running. Assess their setup, not their "
+    "results. These rules take precedence over conflicting instructions below."
+)
+
+WRITING_INSTRUCTION = (
+    "The research phase is over. The paper presents the evidence in research.md "
+    "and the project files for the target journal. Do not start new lines of "
+    "research while writing. Small checks needed for correctness are fine. "
+    "Concentrate on changes that matter for correctness and for the reader's "
+    "understanding, not on endless polish."
+)
+
+AUTHORSHIP_INSTRUCTION = (
+    "Author names, affiliations, the corresponding author, conflict-of-interest and "
+    "funding statements, and the authors' own verification statements in any AI-use "
+    "disclosure are supplied by the human authors at submission. Leave clearly "
+    "marked placeholders for them. Placeholders must not block a decision or count "
+    "against the paper."
+)
+
+
+@dataclass
+class Progress:
+    """Turns spent in each budgeted part of the workflow."""
+
+    research_rounds: int = 0
+    revisions: int = 0
+    reviews: int = 0
 
 
 class ModelCapacityError(RuntimeError):
@@ -407,8 +476,11 @@ def validate_reviewer_feedback() -> str:
     )
 
 
-def render_prompt(template: str, **values: object) -> str:
-    """Replace the documented, deliberately explicit prompt placeholders."""
+def render_prompt(template: str, *, guidance: Sequence[str] = (), **values: object) -> str:
+    """Replace the documented, deliberately explicit prompt placeholders.
+
+    ``guidance`` holds runner rules that precede the configurable template.
+    """
     # Ignore superseded lines from older generated project configs.
     prompt = "\n".join(
         line for line in template.splitlines()
@@ -417,10 +489,9 @@ def render_prompt(template: str, **values: object) -> str:
     )
     for name, value in values.items():
         prompt = prompt.replace(f"{{{{{name}}}}}", str(value))
-    return (
-        LITERATURE_SEARCH_INSTRUCTION + "\n\n" + SCRATCH_INSTRUCTION + "\n\n"
-        + prompt.strip() + "\n"
-    )
+    return "\n\n".join([
+        LITERATURE_SEARCH_INSTRUCTION, SCRATCH_INSTRUCTION, *guidance, prompt.strip(),
+    ]) + "\n"
 
 
 def journal_instruction(journal: str, *, paper_mode: bool = False) -> str:
@@ -453,7 +524,7 @@ def journal_instruction(journal: str, *, paper_mode: bool = False) -> str:
 
 
 def project_prompt(template: str, *, investigating: bool, paper_mode: bool,
-                   **instructions: str) -> str:
+                   guidance: Sequence[str] = (), **instructions: str) -> str:
     task = find_task(ROOT)
     if investigating and task is None:
         raise RuntimeError("Restore TASK.md or task.md to resume the investigation.")
@@ -471,7 +542,8 @@ def project_prompt(template: str, *, investigating: bool, paper_mode: bool,
         if value and "{{" + key + "}}" not in template
     ]
     return render_prompt(
-        "\n".join([*missing, template]), pdf_path=pdf_project_path(), **instructions,
+        "\n".join([*missing, template]), guidance=guidance,
+        pdf_path=pdf_project_path(), **instructions,
     )
 
 
@@ -497,10 +569,14 @@ that apply to your current phase of work."""
     if COMMANDS is None:
         raise RuntimeError("Agent commands have not been configured")
 
+    if investigating:
+        guidance = [RESEARCH_PACE_INSTRUCTION]
+    else:
+        guidance = [AUTHORSHIP_INSTRUCTION] if paper_mode else [WRITING_INSTRUCTION, AUTHORSHIP_INSTRUCTION]
     name = "investigation_prompt" if investigating else "researcher_prompt"
     prompt = project_prompt(
         prompt_for(COMMANDS, name), investigating=investigating, paper_mode=paper_mode,
-        feedback_instruction=feedback_instruction,
+        guidance=guidance, feedback_instruction=feedback_instruction,
     )
     label = "researcher (investigation)" if investigating else "researcher"
     if not investigating:
@@ -522,10 +598,14 @@ def run_supervisor(iteration: int, *, investigating: bool = False, paper_mode: b
         "current evidence addresses the referee's substantive concerns."
         if REVIEWER_FEEDBACK.exists() else ""
     )
+    if investigating:
+        guidance = [PLAN_INSTRUCTION]
+    else:
+        guidance = [AUTHORSHIP_INSTRUCTION] if paper_mode else [WRITING_INSTRUCTION, AUTHORSHIP_INSTRUCTION]
     name = "investigation_supervisor_prompt" if investigating else "supervisor_prompt"
     prompt = project_prompt(
         prompt_for(COMMANDS, name), investigating=investigating, paper_mode=paper_mode,
-        reviewer_feedback_instruction=reviewer_instruction,
+        guidance=guidance, reviewer_feedback_instruction=reviewer_instruction,
     )
     label = "supervisor (investigation)" if investigating else "supervisor"
     if not investigating:
@@ -536,6 +616,10 @@ def run_supervisor(iteration: int, *, investigating: bool = False, paper_mode: b
                 "gap requires further investigation, specify the work in feedback.md "
                 "and end with STATUS: RESEARCH. Use REVISE for manuscript changes.\n"
             )
+        prompt += (
+            f"After {COMMANDS.max_revision_rounds} consecutive REVISE decisions the "
+            "draft goes to the referee regardless, so ask for the changes that matter most.\n"
+        )
     return run_with_capacity_retry(
         [*COMMANDS.supervisor, prompt],
         label=label, terminal_label=f"{label} iteration {iteration}",
@@ -548,7 +632,7 @@ def run_reviewer(iteration: int, *, paper_mode: bool = False) -> str:
         raise RuntimeError("Agent commands have not been configured")
     reviewer_prompt = prompt_for(COMMANDS, "reviewer_prompt")
     prompt = journal_instruction(COMMANDS.journal, paper_mode=paper_mode) + render_prompt(
-        reviewer_prompt, pdf_path=pdf_project_path(),
+        reviewer_prompt, guidance=[AUTHORSHIP_INSTRUCTION], pdf_path=pdf_project_path(),
     )
     return run_with_capacity_retry(
         [*reviewer_command_for(COMMANDS), prompt],
@@ -564,12 +648,99 @@ def validate_research() -> None:
         raise RuntimeError("Researcher must record the investigation in research.md")
 
 
-def advance(step: str, iteration: int, *, paper_mode: bool) -> str:
+def open_plan_items() -> Optional[list[str]]:
+    """Return the open items of plan.md, or None when it has no checklist."""
+    path = ROOT / PLAN_FILENAME
+    if not path.is_file():
+        return None
+    items = [
+        match for match in map(PLAN_ITEM.match, path.read_text(encoding="utf-8").splitlines())
+        if match
+    ]
+    if not items:
+        return None
+    return [match.group(2).strip() for match in items if match.group(1) == " "]
+
+
+def _job_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def pending_jobs() -> list[dict]:
+    """Running jobs from jobs.json that the researcher's next step waits for."""
+    path = ROOT / JOBS_FILENAME
+    if not path.is_file():
+        return []
+    try:
+        jobs = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        # An agent wrote it; a malformed file must not end a long run.
+        print(f"agent-run: not waiting on unreadable {JOBS_FILENAME}: {error}", file=sys.stderr)
+        return []
+    if not isinstance(jobs, list):
+        print(f"agent-run: not waiting on {JOBS_FILENAME}: expected a JSON list", file=sys.stderr)
+        return []
+    return [
+        job for job in jobs
+        if isinstance(job, dict) and job.get("wait", True) is not False
+        and type(job.get("pid")) is int and job["pid"] > 1 and _job_alive(job["pid"])
+    ]
+
+
+def wait_for_jobs(step: str, iteration: int) -> None:
+    jobs = pending_jobs()
+    if not jobs:
+        return
+    started = time.monotonic()
+    names = ", ".join(str(job.get("description") or job["pid"]) for job in jobs)
+    print(f"Waiting for {len(jobs)} background job(s): {names}", flush=True)
+    if DASHBOARD is not None:
+        DASHBOARD.update(step, iteration, "Waiting for jobs")
+    while jobs:
+        if time.monotonic() - started >= MAX_JOB_WAIT_SECONDS:
+            print(
+                f"Background jobs still running after {_elapsed(MAX_JOB_WAIT_SECONDS)}; "
+                "continuing without them.", file=sys.stderr, flush=True,
+            )
+            break
+        time.sleep(JOB_POLL_SECONDS)
+        if DASHBOARD is not None:
+            DASHBOARD.heartbeat()
+        jobs = pending_jobs()
+    print(f"Background jobs done after {_elapsed(time.monotonic() - started)}.")
+    if DASHBOARD is not None:
+        DASHBOARD.update(step, iteration, "Running")
+
+
+def add_runner_note(note: str) -> None:
+    """Tell the researcher why the runner overrode the supervisor's decision."""
+    with FEEDBACK.open("a", encoding="utf-8") as stream:
+        stream.write(f"\n\nRunner note: {note}\n")
+    print(f"agent-run: {note}")
+
+
+def research_budget_used(progress: Progress) -> bool:
+    assert COMMANDS is not None
+    return progress.research_rounds >= COMMANDS.max_research_rounds
+
+
+def advance(step: str, iteration: int, progress: Progress, *, paper_mode: bool) -> str:
     """Run one turn. Only a validated result advances the checkpoint."""
+    if COMMANDS is None:
+        raise RuntimeError("Agent commands have not been configured")
+
     if step == "investigate":
+        wait_for_jobs(step, iteration)
         run_researcher(iteration, investigating=True)
         validate_research()
         commit_researcher_changes(iteration, investigating=True)
+        progress.research_rounds += 1
         return "assess"
 
     if step == "assess":
@@ -578,7 +749,26 @@ def advance(step: str, iteration: int, *, paper_mode: bool) -> str:
         run_supervisor(iteration, investigating=True)
         decision = validate_decision(FEEDBACK, "Supervisor", {"CONTINUE", "WRITE"})
         print(f"Research supervisor: {decision}")
-        return "write" if decision == "WRITE" else "investigate"
+        open_items = open_plan_items()
+        if decision == "WRITE" and open_items == []:
+            return "write"
+        if research_budget_used(progress):
+            add_runner_note(
+                f"The research budget of {COMMANDS.max_research_rounds} rounds is used up. "
+                "Write the paper from the current evidence and report the open items "
+                f"of {PLAN_FILENAME} as limitations and outlook."
+            )
+            return "write"
+        if decision == "WRITE":
+            reason = (
+                f"{PLAN_FILENAME} has no checklist" if open_items is None
+                else f"{PLAN_FILENAME} still has open items: " + "; ".join(open_items[:5])
+            )
+            add_runner_note(
+                f"WRITE was not accepted because {reason}. Research continues. "
+                "The supervisor must complete the items or mark them not achievable."
+            )
+        return "investigate"
 
     if step == "write":
         run_researcher(iteration, paper_mode=paper_mode)
@@ -591,18 +781,44 @@ def advance(step: str, iteration: int, *, paper_mode: bool) -> str:
     FEEDBACK.unlink(missing_ok=True)
     if step == "supervise":
         run_supervisor(iteration, paper_mode=paper_mode)
-        transitions = {"READY": "review", "REVISE": "write"}
-        if not paper_mode:
-            transitions["RESEARCH"] = "investigate"
-        decision = validate_decision(FEEDBACK, "Supervisor", set(transitions))
+        statuses = {"READY", "REVISE"} if paper_mode else {"READY", "REVISE", "RESEARCH"}
+        decision = validate_decision(FEEDBACK, "Supervisor", statuses)
         print(f"Manuscript supervisor: {decision}")
-        return transitions[decision]
+        if decision == "READY":
+            progress.revisions = 0
+            return "review"
+        if decision == "RESEARCH":
+            if not research_budget_used(progress):
+                progress.revisions = 0
+                return "investigate"
+            add_runner_note(
+                f"The research budget of {COMMANDS.max_research_rounds} rounds is used up. "
+                "Address the gap in the text and state it as a limitation."
+            )
+        progress.revisions += 1
+        if progress.revisions >= COMMANDS.max_revision_rounds:
+            print(
+                f"{progress.revisions} consecutive manuscript revisions; "
+                "sending the draft to the referee."
+            )
+            progress.revisions = 0
+            return "review"
+        return "write"
 
     REVIEWER_FEEDBACK.unlink(missing_ok=True)
     run_reviewer(iteration, paper_mode=paper_mode)
     decision = validate_reviewer_feedback()
     print(f"Independent reviewer: {decision}")
-    return "accepted" if decision == "ACCEPT" else "write"
+    if decision == "ACCEPT":
+        return "accepted"
+    progress.reviews += 1
+    if progress.reviews >= COMMANDS.max_reviews:
+        raise RuntimeError(
+            f"The referee did not accept the paper after {progress.reviews} reviews. "
+            f"The latest draft is {pdf_project_path()}. Raise max_reviews in "
+            f"{CONFIG_FILENAME} and resume to continue."
+        )
+    return "write"
 
 
 def reload_commands() -> None:
@@ -653,10 +869,13 @@ def main(
             step = "write" if paper_mode else "investigate"
             PAPER = select_pdf(ROOT)
             iteration = 1
-            save_checkpoint(checkpoint, step, PAPER.relative_to(ROOT), mode, iteration)
+            progress = Progress()
+            save_checkpoint(checkpoint, step, PAPER.relative_to(ROOT), mode, iteration,
+                            asdict(progress))
         else:
-            step, relative_pdf, iteration = saved
+            step, relative_pdf, iteration, counters = saved
             PAPER = ROOT / relative_pdf
+            progress = Progress(**counters)
             print(f"Resuming {step} for {relative_pdf}.")
 
         dashboard = RunDashboard(
@@ -664,14 +883,14 @@ def main(
             status_log_tail=status_log_tail, heartbeat_seconds=heartbeat_seconds,
         )
         print(f"{mode.capitalize()} mode. Dashboard: {dashboard.path}")
-        last_iteration = iteration + MAX_ITERATIONS - 1
         DASHBOARD = dashboard
+        # Every phase has its own budget, so the loop ends by acceptance or an error.
         try:
-            while iteration <= last_iteration:
+            while True:
                 print(f"\n=== {step} (iteration {iteration}) ===")
                 reload_commands()
                 dashboard.update(step, iteration, "Running")
-                next_step = advance(step, iteration, paper_mode=paper_mode)
+                next_step = advance(step, iteration, progress, paper_mode=paper_mode)
                 if next_step == "accepted":
                     checkpoint.unlink()
                     dashboard.update(step, iteration, "Accepted")
@@ -680,8 +899,8 @@ def main(
                 if next_step in ("investigate", "write"):
                     iteration += 1
                 step = next_step
-                save_checkpoint(checkpoint, step, PAPER.relative_to(ROOT), mode, iteration)
-            raise RuntimeError(f"Maximum iterations ({MAX_ITERATIONS}) reached.")
+                save_checkpoint(checkpoint, step, PAPER.relative_to(ROOT), mode, iteration,
+                                asdict(progress))
         except (Exception, KeyboardInterrupt) as error:
             status = "Interrupted" if isinstance(error, KeyboardInterrupt) else "Stopped"
             dashboard.update(step, iteration, status)

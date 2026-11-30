@@ -26,6 +26,7 @@ if investigating:
     assert not pdf.exists()
     assert "Target journal" not in prompt
     if role == "researcher":
+        assert "There is no deadline" in prompt
         if record.exists():
             assert "Check route B" in feedback.read_text()
             record.write_text("Routes A and B checked. See counts.csv.\n")
@@ -34,13 +35,17 @@ if investigating:
             record.write_text("Route A checked. Route B outstanding.\n")
     elif role == "supervisor":
         assert not feedback.exists()
+        assert "You own plan.md" in prompt
         if "Route B outstanding" in record.read_text():
+            Path("plan.md").write_text("- [x] Check route A\n- [ ] Check route B\n")
             feedback.write_text("Check route B.\nSTATUS: CONTINUE\n")
         else:
+            Path("plan.md").write_text("- [x] Check route A\n- [x] Check route B\n")
             feedback.write_text("Both routes checked.\nSTATUS: WRITE\n")
     turn = "investigation " + role
 else:
     assert "Target journal: Journal of Testing" in prompt
+    assert "supplied by the human authors at submission" in prompt
     if role == "researcher":
         assert "STATUS: WRITE" in feedback.read_text()
         assert "research.md" in prompt

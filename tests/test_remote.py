@@ -49,7 +49,7 @@ class RunnerArgumentTests(unittest.TestCase):
             "--timeout", "3600", "--heartbeat", "10", "--verbose",
         ])
         # New options must be forwarded or listed here deliberately.
-        local_only = {"help", "version", "folder", "folder_option", "ssh", "status_gist", "attach"}
+        local_only = {"help", "version", "folder", "folder_option", "ssh", "status_gist", "attach", "checkprompt"}
         forwarded = {"paper", "status_log_tail", "email", "timeout", "heartbeat", "verbose"}
         dests = {action.dest for action in cli.build_parser()._actions}
         self.assertEqual(dests - local_only, forwarded)

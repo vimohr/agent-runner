@@ -9,6 +9,10 @@ from typing import Iterator, Optional
 from .documents import PDF_FILENAMES
 
 
+# Phase budgets used so far; older checkpoints start them at zero.
+COUNTERS = ("research_rounds", "revisions", "reviews")
+
+
 @contextmanager
 def project_checkpoint(root: Path) -> Iterator[Path]:
     directory = root / ".agent-run"
@@ -29,7 +33,9 @@ def project_checkpoint(root: Path) -> Iterator[Path]:
         yield directory / "workflow.json"
 
 
-def load_checkpoint(path: Path, mode: str, legacy_mode: str) -> Optional[tuple[str, Path, int]]:
+def load_checkpoint(
+    path: Path, mode: str, legacy_mode: str,
+) -> Optional[tuple[str, Path, int, dict[str, int]]]:
     if not path.exists():
         return None
     try:
@@ -51,15 +57,21 @@ def load_checkpoint(path: Path, mode: str, legacy_mode: str) -> Optional[tuple[s
         iteration = state.get("iteration", 1)
         if type(iteration) is not int or iteration < 1:
             raise ValueError("invalid iteration")
+        counters = {name: state.get(name, 0) for name in COUNTERS}
+        if any(type(value) is not int or value < 0 for value in counters.values()):
+            raise ValueError("invalid phase counter")
     except (TypeError, KeyError, ValueError) as error:
         raise RuntimeError(f"Invalid workflow checkpoint {path}: {error}") from error
-    return step, pdf, iteration
+    return step, pdf, iteration, counters
 
 
-def save_checkpoint(path: Path, step: str, pdf: Path, mode: str, iteration: int) -> None:
+def save_checkpoint(
+    path: Path, step: str, pdf: Path, mode: str, iteration: int,
+    counters: Optional[dict[str, int]] = None,
+) -> None:
     temporary = path.with_suffix(".tmp")
     temporary.write_text(
         json.dumps({"step": step, "pdf": pdf.as_posix(), "mode": mode,
-                    "iteration": iteration}) + "\n", encoding="utf-8",
+                    "iteration": iteration, **(counters or {})}) + "\n", encoding="utf-8",
     )
     temporary.replace(path)

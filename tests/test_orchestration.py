@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import subprocess
@@ -73,7 +74,7 @@ class ReviewLoopTests(unittest.TestCase):
             ])
             tracked = subprocess.check_output(["git", "ls-files"], cwd=root, text=True)
             self.assertEqual(set(tracked.splitlines()), {
-                "task.md", "research.md", "counts.csv", "paper.tex", "paper.pdf",
+                "task.md", "research.md", "plan.md", "counts.csv", "paper.tex", "paper.pdf",
             })
             self.assertEqual((root / "reviewer-feedback.md").read_text(), "STATUS: ACCEPT\n")
 
@@ -100,6 +101,7 @@ class ReviewLoopTests(unittest.TestCase):
                     (root / "reviewer-feedback.md").write_text(f"STATUS: {next(reports)}")
                 elif label.startswith("supervisor"):
                     self.assertFalse((root / "feedback.md").exists())
+                    (root / "plan.md").write_text("- [x] Support the claim\n")
                     (root / "feedback.md").write_text(f"STATUS: {next(reports)}")
                 return ""
 
@@ -275,6 +277,160 @@ class ReviewLoopTests(unittest.TestCase):
             path.write_text("STATUS: ACCEPT\nMore comments\n")
             with self.assertRaisesRegex(RuntimeError, "must end"):
                 orchestrator.validate_decision(path, "Reviewer", {"ACCEPT", "REVISE"})
+
+
+class ResearchBudgetTests(unittest.TestCase):
+    """Scripted agents: each supervisor or referee turn pops its next decision."""
+
+    def run_project(self, decisions, *, plans=(), paper_mode=False, **budgets):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        root = self.root = Path(self.temporary.name)
+        (root / "TASK.md").write_text("Map the phase diagram.")
+        if paper_mode:
+            (root / "paper.pdf").write_bytes(b"%PDF-1.4\n" + b"x" * 1000)
+        commands = AgentCommands(researcher=("author",), supervisor=("supervisor",),
+                                 reviewer=("referee",), **budgets)
+        decisions, plans = iter(decisions), iter(plans)
+        self.calls, self.prompts, self.feedback_seen = [], {}, []
+
+        def fake_run(command, *, label, terminal_label):
+            self.calls.append(label)
+            self.prompts.setdefault(label, command[-1])
+            if label == "researcher (investigation)":
+                feedback = root / "feedback.md"
+                self.feedback_seen.append(feedback.read_text() if feedback.exists() else "")
+                (root / "research.md").write_text("Findings.")
+            elif label == "researcher":
+                (root / "paper.pdf").write_bytes(b"%PDF-1.4\n" + b"x" * 1000)
+            else:
+                if label == "supervisor (investigation)":
+                    (root / "plan.md").write_text(next(plans))
+                report = "reviewer-feedback.md" if label == "reviewer" else "feedback.md"
+                (root / report).write_text(f"STATUS: {next(decisions)}\n")
+            return ""
+
+        with patch.object(orchestrator, "run", side_effect=fake_run), \
+                patch.object(orchestrator, "commit_researcher_changes"):
+            orchestrator.main(root, commands, paper_mode=paper_mode)
+
+    def test_write_waits_until_every_plan_item_is_settled(self):
+        self.run_project(
+            ["WRITE", "WRITE", "READY", "ACCEPT"],
+            plans=["- [x] Benchmarks\n- [ ] Production scan\n",
+                   "- [x] Benchmarks\n- [~] Production scan: needs 10 GPUs\n"],
+        )
+        self.assertEqual(self.calls, [
+            "researcher (investigation)", "supervisor (investigation)",
+            "researcher (investigation)", "supervisor (investigation)",
+            "researcher", "supervisor", "reviewer",
+        ])
+        prompt = self.prompts["supervisor (investigation)"]
+        self.assertIn("You own plan.md", prompt)
+        self.assertLess(prompt.index("You own plan.md"), prompt.index("You are the SUPERVISOR"))
+        self.assertIn("There is no deadline", self.prompts["researcher (investigation)"])
+
+    def test_runner_note_explains_a_refused_write(self):
+        self.run_project(
+            ["WRITE", "WRITE", "READY", "ACCEPT"],
+            plans=["- [x] Benchmarks\n- [ ] Production scan\n", "- [x] Production scan\n"],
+        )
+        refused = self.feedback_seen[1]
+        self.assertTrue(refused.startswith("STATUS: WRITE"))
+        self.assertIn("plan.md still has open items: Production scan", refused)
+        self.assertIn("Research continues", refused)
+
+    def test_research_budget_moves_to_writing(self):
+        self.run_project(["CONTINUE", "CONTINUE", "READY", "ACCEPT"],
+                         plans=["- [ ] Scan\n"] * 2, max_research_rounds=2)
+        self.assertEqual(self.calls.count("researcher (investigation)"), 2)
+        self.assertEqual(self.calls[-3:], ["researcher", "supervisor", "reviewer"])
+
+    def test_research_request_after_budget_becomes_a_revision(self):
+        self.run_project(["WRITE", "RESEARCH", "READY", "ACCEPT"],
+                         plans=["- [x] Scan\n"], max_research_rounds=1)
+        self.assertEqual(self.calls.count("researcher (investigation)"), 1)
+
+    def test_endless_revisions_go_to_the_referee(self):
+        self.run_project(["REVISE", "REVISE", "ACCEPT"], paper_mode=True, max_revision_rounds=2)
+        self.assertEqual(self.calls, ["researcher", "supervisor", "researcher", "supervisor", "reviewer"])
+        self.assertIn("After 2 consecutive REVISE", self.prompts["supervisor"])
+        self.assertIn("supplied by the human authors", self.prompts["supervisor"])
+        self.assertIn("supplied by the human authors", self.prompts["reviewer"])
+
+    def test_review_budget_stops_the_run_and_keeps_counters(self):
+        with self.assertRaisesRegex(RuntimeError, "did not accept the paper after 2 reviews"):
+            self.run_project(["READY", "REJECT", "READY", "REVISE"], paper_mode=True, max_reviews=2)
+        state = json.loads((self.root / ".agent-run/workflow.json").read_text())
+        self.assertEqual(state["step"], "review")
+        self.assertEqual(state["reviews"], 1)
+
+    def test_old_checkpoints_resume_with_empty_counters(self):
+        from agent_runner.checkpoint import load_checkpoint, save_checkpoint
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "workflow.json"
+            path.write_text(json.dumps({"step": "write", "pdf": "paper.pdf", "mode": "research", "iteration": 93}))
+            self.assertEqual(load_checkpoint(path, "research", "research")[3],
+                             {"research_rounds": 0, "revisions": 0, "reviews": 0})
+            save_checkpoint(path, "write", Path("paper.pdf"), "research", 94, {"research_rounds": 3, "revisions": 1, "reviews": 0})
+            self.assertEqual(load_checkpoint(path, "research", "research")[3]["research_rounds"], 3)
+            path.write_text(json.dumps({"step": "write", "pdf": "paper.pdf", "mode": "research", "reviews": -1}))
+            with self.assertRaisesRegex(RuntimeError, "phase counter"):
+                load_checkpoint(path, "research", "research")
+
+
+class BackgroundJobTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        patcher = patch.object(orchestrator, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write_jobs(self, jobs):
+        (self.root / "jobs.json").write_text(json.dumps(jobs))
+
+    def test_only_running_jobs_marked_wait_are_pending(self):
+        self.write_jobs([
+            {"pid": 101, "description": "scan L=8"},
+            {"pid": 102, "description": "side job", "wait": False},
+            {"pid": 103, "description": "finished"},
+            {"pid": "104"}, "junk",
+        ])
+        with patch.object(orchestrator, "_job_alive", side_effect=lambda pid: pid != 103):
+            self.assertEqual([job["pid"] for job in orchestrator.pending_jobs()], [101])
+
+    def test_malformed_jobs_file_is_reported_not_fatal(self):
+        (self.root / "jobs.json").write_text("{not json")
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(orchestrator.pending_jobs(), [])
+        self.assertIn("unreadable jobs.json", stderr.getvalue())
+
+    def test_researcher_turn_waits_for_jobs(self):
+        self.write_jobs([{"pid": 101, "description": "scan L=8"}])
+        alive = iter([True, True, True, False])
+        dashboard = RunDashboard(self.root, "research", None)
+        with patch.object(orchestrator, "_job_alive", side_effect=lambda pid: next(alive)), \
+                patch.object(orchestrator.time, "sleep") as sleep, \
+                patch.object(orchestrator, "DASHBOARD", dashboard), \
+                patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            orchestrator.wait_for_jobs("investigate", 4)
+        self.assertEqual(sleep.call_count, 3)
+        self.assertIn("Waiting for 1 background job(s): scan L=8", stdout.getvalue())
+        self.assertEqual([event["status"] for event in dashboard.events], ["Waiting for jobs", "Running"])
+
+    def test_wait_is_bounded(self):
+        self.write_jobs([{"pid": 101}])
+        clock = iter([0.0, orchestrator.MAX_JOB_WAIT_SECONDS, orchestrator.MAX_JOB_WAIT_SECONDS])
+        with patch.object(orchestrator, "_job_alive", return_value=True), \
+                patch.object(orchestrator.time, "monotonic", side_effect=lambda: next(clock)), \
+                patch.object(orchestrator.time, "sleep") as sleep, \
+                patch("sys.stdout", new_callable=io.StringIO), \
+                patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            orchestrator.wait_for_jobs("investigate", 4)
+        sleep.assert_not_called()
+        self.assertIn("continuing without them", stderr.getvalue())
 
 
 if __name__ == "__main__":

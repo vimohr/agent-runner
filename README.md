@@ -73,7 +73,7 @@ exist, `TASK.md` takes precedence.
 
 | Stage | Work and handoff | Decision |
 | --- | --- | --- |
-| Investigation | The researcher reads the brief, carries out research, and records methods, findings, limitations, and links to supporting evidence in `research.md`. The supervisor checks that evidence against the question and writes `feedback.md`. | `CONTINUE` requests specific follow-up. `WRITE` approves the evidence for drafting. A well-supported negative result can qualify. |
+| Investigation | The supervisor keeps the research plan in `plan.md`. The researcher works through it one step per turn and records methods, findings, limitations, and links to supporting evidence in `research.md`. The supervisor checks that evidence and writes `feedback.md`. | `CONTINUE` names the next plan item. `WRITE` is accepted only when every plan item is done or marked not achievable. |
 | Manuscript | The researcher writes or revises the editable paper and generates the PDF. The supervisor checks the draft against the evidence. | `REVISE` returns to drafting. In research mode, `RESEARCH` reopens the investigation. `READY` sends the paper for independent review. |
 | Independent review | The referee reads the draft, can inspect the evidence, and writes `reviewer-feedback.md`. | `REVISE` and `REJECT` return to the author and supervisor. `ACCEPT` completes the run. |
 
@@ -81,6 +81,72 @@ Each decision is the final line of the corresponding report, for example
 `STATUS: WRITE`. Each turn launches the configured command in a new process.
 The default commands start fresh conversations. The brief, research record,
 artifacts, draft, and current feedback carry context across turns.
+
+### Check the brief before starting
+
+Add `--checkprompt` to have an agent assess the brief before the run starts:
+
+```sh
+agent-run path/to/project --checkprompt
+agent-run --ssh=99problems --folder=/scratch/me/project --checkprompt
+```
+
+The check runs on your machine with the project's supervisor command, or the
+standard supervisor command when the project has no `agent-run.json` yet. The
+agent describes the outcome you most likely intend and the outcome the workflow
+will probably produce from the brief as written. It lists gaps such as a
+missing goal, deliverables, success criteria, scope, benchmarks, or resource
+limits, judges feasibility, and suggests a revised brief with the choices you
+must confirm marked "(confirm)". It ends with `VERDICT: GOOD`,
+`NEEDS CHANGES`, or `UNCLEAR`. You can then continue, edit `TASK.md`, start
+from the suggested brief, check again, or abort. For a remote-only project the
+brief is fetched, checked locally, and uploaded only if you changed it. Without
+a terminal, the run starts only on `VERDICT: GOOD`.
+
+### A research-first workflow
+
+Most of a run is research. The writing phase starts only when the questions in
+the plan are answered, or when the supervisor judges that further progress is
+not realistically achievable, and then always produces a paper for the target
+journal.
+
+- **Research plan.** In its first turn the investigation supervisor writes
+  `plan.md`: the questions needed to reach the brief's main goal, broken into
+  milestones such as benchmarks, convergence tests, and production
+  calculations. Each milestone is a checklist item, `- [ ]` open, `- [x]` done,
+  or `- [~]` not achievable with a reason. The runner refuses `WRITE` while an
+  item is open, continues the research, and adds a runner note to
+  `feedback.md` that says why. The supervisor is also asked to redirect work
+  that has drifted to a sub-question that does not serve the brief.
+- **No deadline.** The researcher is told to take one plan step per turn and to
+  validate and converge it rather than produce a quick result.
+- **Long calculations.** The researcher can start a calculation in the
+  background, for example with `setsid nohup command > log 2>&1 &`, record it
+  in `jobs.json`, and end its turn:
+
+  ```json
+  [{"pid": 41234, "description": "L=8 scan", "log": "calculations/logs/l8.log", "wait": true}]
+  ```
+
+  Before the next researcher turn the runner waits, without starting agents,
+  until every job marked `"wait": true` has exited. The dashboard shows
+  "Waiting for jobs" meanwhile. A wait ends after 72 hours.
+- **Budgets.** Each phase has its own budget in `agent-run.json`:
+
+  | Setting | Default | When it is reached |
+  | --- | --- | --- |
+  | `max_research_rounds` | 150 | The run moves to writing, and the paper reports open plan items as limitations. A later `RESEARCH` decision is treated as `REVISE`. |
+  | `max_revision_rounds` | 5 | After this many consecutive `REVISE` decisions from the manuscript supervisor, the draft goes to the referee. |
+  | `max_reviews` | 4 | The run stops with a failure email after this many referee reports without `ACCEPT`. Raise it and resume to continue. |
+
+  The counts are stored in the checkpoint and survive a resume.
+- **Author details.** All writing and review agents are told that author names,
+  affiliations, conflict-of-interest and funding statements, and the authors'
+  own AI-use verification are supplied by the human authors. Placeholders for
+  them do not block `READY` or `ACCEPT`.
+
+These rules are part of the runner, so they also apply to projects whose
+`agent-run.json` contains older prompts.
 
 Each turn gets a private scratch directory under `.agent-run/tmp/`, exported as
 `TMPDIR`, `TMP`, and `TEMP`, and the prompt asks the agent to use it instead of
@@ -258,15 +324,15 @@ For example:
   "journal": "",
   "researcher": [
     "codex", "exec", "--model", "gpt-6-astra",
-    "--config", "model_reasoning_effort=\"max\"",
+    "--config", "model_reasoning_effort=\"high\"",
     "--sandbox", "workspace-write"
   ],
   "supervisor": [
-    "claude", "-p", "--model", "claude-opus-5-5", "--effort", "max"
+    "claude", "-p", "--model", "claude-opus-5-5", "--effort", "high"
   ],
   "reviewer": [
     "codex", "exec", "--model", "gpt-6-astra",
-    "--config", "model_reasoning_effort=\"max\"",
+    "--config", "model_reasoning_effort=\"high\"",
     "--sandbox", "workspace-write"
   ],
   "researcher_prompt": [
@@ -305,7 +371,7 @@ omitted field, the standard target is Physical Review Research. In research
 mode, a target journal named in the brief takes precedence over that standard.
 Journal instructions start at the manuscript stage.
 
-Agents are not told the current iteration or the 100-iteration safety limit.
+Agents are not told the current iteration or the research budget.
 For compatibility with older project configurations, prompt lines containing
 the former `{{iteration}}` placeholder are omitted before an agent starts.
 Move any other instructions on those lines to separate lines in your

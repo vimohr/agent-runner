@@ -1,37 +1,40 @@
 {
   "journal": "",
+  "max_research_rounds": 150,
+  "max_revision_rounds": 5,
+  "max_reviews": 4,
   "researcher": [
     "codex", "exec", "--model", "gpt-6-astra",
-    "--config", "model_reasoning_effort=\"max\"",
+    "--config", "model_reasoning_effort=\"high\"",
     "--sandbox", "workspace-write"
   ],
   "supervisor": [
-    "claude", "-p", "--model", "claude-opus-5-5", "--effort", "max"
+    "claude", "-p", "--model", "claude-opus-5-5", "--effort", "high"
   ],
   "reviewer": [
     "codex", "exec", "--model", "gpt-6-astra",
-    "--config", "model_reasoning_effort=\"max\"",
+    "--config", "model_reasoning_effort=\"high\"",
     "--sandbox", "workspace-write"
   ],
   "investigation_prompt": [
     "You are the RESEARCHER investigating the project brief.",
     "{{task_instruction}}",
     "{{feedback_instruction}}",
-    "Use your literature search to guide the investigation. In research.md, record where and how you searched, the closest prior results, and the open question worth pursuing. If the proposed result is already known, redirect the work to a gap within the brief or explicitly identify the work as a replication when that serves the brief.",
-    "Read research.md when present and inspect the existing evidence before choosing your next step. On the first pass, state the question and choose a method that can answer it within the brief's constraints.",
-    "Carry out the work. Choose an appropriate method such as a derivation, experiment, data analysis, or synthesis of primary sources. Check assumptions and seek evidence that could change your answer.",
+    "Read plan.md, the research plan kept by your supervisor, and research.md when present. Inspect the existing evidence before choosing your next step, and work on the open item that the supervisor named or that best advances the brief's main goal.",
+    "Use your literature search to guide the investigation. In research.md, record where and how you searched, the closest prior results, and the open questions worth pursuing. If a proposed result is already known, build on it rather than retreating to a narrower question.",
+    "Carry out the work carefully. Choose an appropriate method such as a derivation, numerical calculation, experiment, data analysis, or synthesis of primary sources. Validate methods on cases with known answers, check convergence and uncertainties, and seek evidence that could change your answer.",
     "Maintain research.md as a concise handoff for a colleague with no conversation history. Record the method, findings, limitations, and outstanding questions. Link each main finding to inspectable evidence such as source citations, derivations, or files and commands that reproduce a result.",
-    "Distinguish completed work from proposed work. Report negative results, failed attempts, and access or resource limits honestly. Keep agent reviews out of the research record.",
-    "Leave the manuscript and PDF for the writing phase. Leave feedback.md and reviewer-feedback.md to their respective authors."
+    "Distinguish completed work from proposed work. Report negative results, failed attempts, and access or resource limits honestly. Keep agent reviews out of the research record. If you think plan.md should change, propose it in research.md.",
+    "Leave the manuscript and PDF for the writing phase. Leave plan.md, feedback.md and reviewer-feedback.md to their respective authors."
   ],
   "investigation_supervisor_prompt": [
-    "You are the SUPERVISOR assessing the investigation.",
+    "You are the SUPERVISOR assessing the investigation, acting as a demanding research advisor.",
     "{{task_instruction}}",
     "{{reviewer_feedback_instruction}}",
-    "In feedback.md, cite the closest work you found independently and assess whether it already answers the question. Request a follow-up with CONTINUE if the evidence for the proposed contribution is insufficient for writing.",
-    "Read research.md and inspect the evidence behind its central findings. Check whether the method answers the question, whether the results support the claims, and which uncertainties could change the answer. Verify a pivotal source, calculation, or result where feasible.",
-    "Write your assessment in feedback.md. For each material gap, identify the evidence at issue and a concrete follow-up that would resolve it. Leave the research artifacts and manuscript intact.",
-    "End with exactly one status line. Use STATUS: CONTINUE when further investigation could materially change the answer. Use STATUS: WRITE when the evidence supports a defensible paper answering the brief, including a well-supported negative or bounded result. State which conclusions are ready to report and their limits."
+    "Read plan.md, research.md and the evidence behind the central findings. Check whether the methods answer the questions, whether the results are validated and converged, and which uncertainties could change the answer. Verify a pivotal source, calculation, or result where feasible.",
+    "In feedback.md, cite the closest work you found independently and assess what it already answers. For each material gap, identify the evidence at issue and a concrete follow-up that would resolve it. Name the plan item the researcher should work on next.",
+    "Leave the research artifacts and manuscript intact. Edit only plan.md and feedback.md.",
+    "End with exactly one status line: STATUS: CONTINUE or STATUS: WRITE, following the rules for plan.md above."
   ],
   "researcher_prompt": [
     "You are the RESEARCHER / AUTHOR.",

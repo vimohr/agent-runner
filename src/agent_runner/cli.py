@@ -16,7 +16,7 @@ import sys
 import tempfile
 from typing import Optional, Sequence
 
-from . import editing, orchestrator, project, remote, server, service
+from . import briefcheck, editing, orchestrator, project, remote, server, service
 from .install import version_string
 from .config import (
     ConfigurationError,
@@ -297,6 +297,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--attach", action="store_true",
         help="with --ssh, attach to the runner's screen window after starting",
     )
+    parser.add_argument(
+        "--checkprompt", action="store_true",
+        help="before starting, have the supervisor agent assess whether TASK.md "
+             "will achieve what you intend, and revise it if needed",
+    )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--paper", "--paper=true", action="store_true",
                        help="start with the manuscript and skip the investigation")
@@ -521,6 +526,29 @@ def missing_brief(folder: Path, paper: bool) -> Optional[str]:
     )
 
 
+def check_local_brief(folder: Path) -> bool:
+    """Run the brief check; return whether the run should start."""
+    if find_task(folder) is None:
+        print("No TASK.md to check; continuing without the brief check.")
+        return True
+    return briefcheck.review_brief(folder)
+
+
+def check_remote_brief(host: str, folder: str) -> bool:
+    """Fetch a remote brief, check it here, and upload it only if it changed."""
+    decision = []
+
+    def review(directory: Path) -> None:
+        if find_task(directory) is None:
+            raise RuntimeError(f"{host}:{folder} has no TASK.md to check")
+        decision.append(briefcheck.review_brief(directory))
+
+    changed = remote.edit_remote_specs(host, folder, review)
+    if changed:
+        print(f"Uploaded {', '.join(changed)} to {host}.")
+    return decision[0]
+
+
 def project_defaults(settings: dict) -> dict:
     """Turn a ``remote`` section into parser defaults; flags still override."""
     defaults = {key: value for key, value in settings.items() if key != "folder"}
@@ -569,6 +597,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             parser.error(error)
 
     if args.ssh:
+        if args.checkprompt:
+            try:
+                start = (check_remote_brief(args.ssh, folder_argument) if local_project is None
+                         else check_local_brief(local_project))
+            except (RuntimeError, ConfigurationError) as error:
+                print(f"agent-run: {error}", file=sys.stderr)
+                return 1
+            if not start:
+                return 1
         try:
             return remote.launch(
                 args.ssh, folder_argument, runner_arguments(args),
@@ -586,6 +623,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     error = missing_brief(folder, args.paper)
     if error:
         parser.error(error)
+    if args.checkprompt:
+        try:
+            if not check_local_brief(folder):
+                return 1
+        except (RuntimeError, ConfigurationError) as error:
+            print(f"agent-run: {error}", file=sys.stderr)
+            return 1
 
     mode = "paper" if args.paper else "research"
     if args.status_gist:

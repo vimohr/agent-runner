@@ -334,20 +334,48 @@ class RemoteUpdateTests(unittest.TestCase):
                 tar.addfile(info, io.BytesIO(data))
         return buffer.getvalue()
 
-    def run_update(self, fetched, edit):
+    def run_update(self, fetched, edit, *, exists=True, create=False):
         calls = []
 
         def ssh(host, script, *args, input_data=None, binary=False, **kwargs):
             calls.append((script, args, input_data))
             if script == remote.RESOLVE_FOLDER:
+                if not exists and args[2] != "create":
+                    return subprocess.CompletedProcess([], 3, stdout="", stderr="")
                 return subprocess.CompletedProcess([], 0, stdout="agent-run 0.7.4\nexisting\n/scratch/p\n", stderr="")
             if script == remote.FETCH_SPECS:
-                return subprocess.CompletedProcess([], 0, stdout=fetched, stderr="")
+                code = 0 if fetched else 6
+                return subprocess.CompletedProcess([], code, stdout=fetched, stderr="")
             return subprocess.CompletedProcess([], 0, stdout="", stderr="")
 
         with patch.object(remote, "_ssh", side_effect=ssh):
-            changed = remote.edit_remote_specs("cluster", "~/p", edit)
+            changed = remote.edit_remote_specs("cluster", "~/p", edit, create=create)
         return changed, calls
+
+    def test_missing_folder_is_created_only_for_a_new_brief(self):
+        with self.assertRaisesRegex(RuntimeError, "no folder ~/p on cluster"):
+            self.run_update(b"", lambda directory: None, exists=False)
+        changed, calls = self.run_update(b"", lambda directory: None, exists=False, create=True)
+        self.assertEqual(changed, [])
+        self.assertNotIn("create", [call[1][2] for call in calls if call[0] == remote.RESOLVE_FOLDER])
+
+        def write(directory):
+            self.assertEqual(list(directory.iterdir()), [])
+            (directory / "TASK.md").write_text("Question\n")
+
+        changed, calls = self.run_update(b"", write, exists=False, create=True)
+        self.assertEqual(changed, ["TASK.md"])
+        resolves = [call[1] for call in calls if call[0] == remote.RESOLVE_FOLDER]
+        self.assertEqual(resolves, [("~/p", "", ""), ("~/p", "", "create")])
+        self.assertEqual([call[1] for call in calls if call[0] == remote.EXTRACT], [("/scratch/p",)])
+
+    def test_existing_folder_without_brief_needs_create(self):
+        with self.assertRaisesRegex(RuntimeError, "has no TASK.md"):
+            self.run_update(b"", lambda directory: None)
+        changed, _ = self.run_update(
+            b"", lambda directory: (directory / "TASK.md").write_text("Q\n"), create=True,
+        )
+        self.assertEqual(changed, ["TASK.md"])
 
     def test_only_changed_files_are_uploaded_verbatim(self):
         fetched = self.tar_of({"TASK.md": b"Question\n", "agent-run.json": self.CONFIG.encode()})

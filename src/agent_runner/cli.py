@@ -535,15 +535,17 @@ def check_local_brief(folder: Path) -> bool:
 
 
 def check_remote_brief(host: str, folder: str) -> bool:
-    """Fetch a remote brief, check it here, and upload it only if it changed."""
+    """Check a remote brief here, writing it first if needed.
+
+    The brief is uploaded only if it changed, and a missing folder is created
+    only then.
+    """
     decision = []
 
     def review(directory: Path) -> None:
-        if find_task(directory) is None:
-            raise RuntimeError(f"{host}:{folder} has no TASK.md to check")
         decision.append(briefcheck.review_brief(directory))
 
-    changed = remote.edit_remote_specs(host, folder, review)
+    changed = remote.edit_remote_specs(host, folder, review, create=True)
     if changed:
         print(f"Uploaded {', '.join(changed)} to {host}.")
     return decision[0]

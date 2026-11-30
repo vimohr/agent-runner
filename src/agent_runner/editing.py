@@ -3,12 +3,13 @@
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Callable
+from typing import Callable, Optional
 
 from .config import CONFIG_FILENAME, ConfigurationError, default_config_text, load_agent_commands
 from .documents import find_task
@@ -19,6 +20,19 @@ TASK_HEADER = (
     "constraints, and what a convincing answer looks like. This comment is\n"
     "removed. Save and close the editor to continue; leave the file empty to cancel. -->\n"
 )
+
+
+# Any agent-run comment is dropped on save, even if the user edited inside it.
+RUNNER_COMMENT = re.compile(r"<!-- agent-run:.*?-->\n?", re.DOTALL)
+
+
+def reference_comment(text: str) -> str:
+    """Show ``text`` below the brief while editing; it is not saved."""
+    return (
+        "\n\n<!-- agent-run: Reference from the brief check. Copy what you need above "
+        "this comment. The whole comment is removed when you save.\n\n"
+        + text.replace("-->", "- ->") + "\n-->\n"
+    )
 
 
 class EditCancelled(RuntimeError):
@@ -57,12 +71,16 @@ def _confirm(question: str) -> bool:
         return False
 
 
-def edit_task(folder: Path) -> Path:
-    """Write or revise the task brief; an empty result keeps the old file."""
+def edit_task(folder: Path, *, reference: Optional[str] = None) -> Path:
+    """Write or revise the task brief; an empty result keeps the old file.
+
+    ``reference``, such as a brief check, is shown in a comment that is not saved.
+    """
     path = find_task(folder) or folder / "TASK.md"
     current = path.read_text(encoding="utf-8") if path.is_file() else ""
-    edited = open_editor(TASK_HEADER + current, ".md")
-    brief = edited.replace(TASK_HEADER, "", 1).strip()
+    note = reference_comment(reference) if reference else ""
+    edited = open_editor(TASK_HEADER + current + note, ".md")
+    brief = RUNNER_COMMENT.sub("", edited).strip()
     if not brief:
         raise EditCancelled(f"{path.name} is empty; nothing was saved")
     if brief + "\n" != current:

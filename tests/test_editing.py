@@ -32,6 +32,24 @@ class FakeEditor:
 
 
 class TaskEditingTests(unittest.TestCase):
+    def test_check_reference_is_shown_but_not_saved(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "TASK.md").write_text("Old question.\n")
+            shown = []
+
+            def editor(text, suffix):
+                shown.append(text)
+                # The user copies a line from the reference and edits inside the comment.
+                return text.replace("Old question.", "Map the phase diagram.").replace("Gaps", "Gap")
+
+            with patch.object(editing, "open_editor", side_effect=editor), \
+                    patch("sys.stdout", new_callable=io.StringIO):
+                editing.edit_task(folder, reference="Gaps: no scope.\n```markdown\nMap it.\n```\n<!-- x -->")
+            self.assertIn("Gaps: no scope.", shown[0])
+            self.assertLess(shown[0].index("Old question."), shown[0].index("Gaps"))
+            self.assertEqual((folder / "TASK.md").read_text(), "Map the phase diagram.\n")
+
     def test_missing_task_is_written_in_editor(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

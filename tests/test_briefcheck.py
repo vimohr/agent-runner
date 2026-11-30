@@ -103,7 +103,7 @@ class ReviewTests(unittest.TestCase):
         self.assertTrue(result)
         self.assertEqual((self.folder / "TASK.md").read_text(),
                          "Map the phase diagram for U/t in [0, 8] (confirm).\n")
-        edit.assert_called_once_with(self.folder)
+        edit.assert_called_once_with(self.folder, reference=briefcheck.parse_assessment(REPORT).text)
         self.assertEqual(output.count("Intended outcome"), 1)
 
     def test_recheck_and_abort(self):
@@ -112,6 +112,25 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.checks, 2)
         self.assertIn("Please answer one of", output)
         self.assertEqual(output.count("Intended outcome"), 2)
+
+    def test_missing_brief_is_written_before_the_check(self):
+        (self.folder / "TASK.md").unlink()
+
+        def write(folder, **kwargs):
+            (folder / "TASK.md").write_text("A new question.\n")
+
+        with patch.object(briefcheck.editing, "interactive", return_value=True), \
+                patch("builtins.input", side_effect=["c"]), \
+                patch.object(briefcheck.editing, "edit_task", side_effect=write) as edit, \
+                patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            self.assertTrue(briefcheck.review_brief(self.folder, run_check=self.check))
+        edit.assert_called_once_with(self.folder)
+        self.assertEqual(self.checks, 1)
+        self.assertIn("No TASK.md yet", stdout.getvalue())
+        (self.folder / "TASK.md").unlink()
+        with patch.object(briefcheck.editing, "interactive", return_value=False), \
+                self.assertRaisesRegex(RuntimeError, "no TASK.md"):
+            briefcheck.review_brief(self.folder, run_check=self.check)
 
     def test_without_a_terminal_only_a_good_verdict_starts(self):
         result, _, output = self.review([], interactive=False)
@@ -132,7 +151,8 @@ class CommandLineTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_remote_brief_is_checked_locally_before_launch(self):
-        def edit_remote_specs(host, folder, edit):
+        def edit_remote_specs(host, folder, edit, *, create):
+            self.assertTrue(create)
             with tempfile.TemporaryDirectory() as temporary:
                 (Path(temporary) / "TASK.md").write_text("Question.\n")
                 edit(Path(temporary))

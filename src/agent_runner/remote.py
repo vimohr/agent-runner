@@ -329,30 +329,40 @@ def push_specs(host: str, folder: str, local_project: Path) -> bool:
     return True
 
 
-def _resolve_existing(host: str, folder: str) -> str:
-    resolved = _ssh(host, RESOLVE_FOLDER, folder, "", "")
-    if resolved.returncode == 3:
-        raise RuntimeError(f"no folder {folder} on {host}")
+def _resolve(host: str, folder: str, *, create: bool = False) -> Optional[str]:
+    """The remote folder's physical path, or None when it does not exist."""
+    resolved = _ssh(host, RESOLVE_FOLDER, folder, "", "create" if create else "")
+    if resolved.returncode == 3 and not create:
+        return None
     if resolved.returncode != 0:
         raise RuntimeError(resolved.stderr.strip() or f"ssh exit {resolved.returncode}")
     return resolved.stdout.strip().splitlines()[-1]
 
 
-def edit_remote_specs(host: str, folder: str, edit: Callable[[Path], None]) -> list[str]:
-    """Edit a remote project's task and settings locally; return uploaded names."""
-    remote_folder = _resolve_existing(host, folder)
-    fetched = _ssh(host, FETCH_SPECS, remote_folder, binary=True)
-    if fetched.returncode == 6:
-        raise RuntimeError(f"{host}:{remote_folder} has no TASK.md or agent-run.json")
-    if fetched.returncode != 0:
-        raise RuntimeError(f"could not read the project files: {fetched.stderr.strip()}")
+def edit_remote_specs(host: str, folder: str, edit: Callable[[Path], None], *,
+                      create: bool = False) -> list[str]:
+    """Edit a remote project's task and settings locally; return uploaded names.
+
+    With ``create``, a missing folder or brief is fine: ``edit`` starts from
+    an empty directory, and the folder is created only when something changed.
+    """
+    remote_folder = _resolve(host, folder)
+    if remote_folder is None and not create:
+        raise RuntimeError(f"no folder {folder} on {host}")
     with tempfile.TemporaryDirectory(prefix="agent-run-") as temporary:
         directory = Path(temporary)
-        with tarfile.open(fileobj=io.BytesIO(fetched.stdout)) as tar:
-            for member in tar.getmembers():
-                if member.name not in SPEC_NAMES or not member.isfile():
-                    raise RuntimeError(f"unexpected file {member.name!r} from {host}")
-                (directory / member.name).write_bytes(tar.extractfile(member).read())
+        if remote_folder is not None:
+            fetched = _ssh(host, FETCH_SPECS, remote_folder, binary=True)
+            if fetched.returncode == 6 and not create:
+                raise RuntimeError(f"{host}:{remote_folder} has no TASK.md or agent-run.json")
+            if fetched.returncode not in (0, 6):
+                raise RuntimeError(f"could not read the project files: {fetched.stderr.strip()}")
+            if fetched.returncode == 0:
+                with tarfile.open(fileobj=io.BytesIO(fetched.stdout)) as tar:
+                    for member in tar.getmembers():
+                        if member.name not in SPEC_NAMES or not member.isfile():
+                            raise RuntimeError(f"unexpected file {member.name!r} from {host}")
+                        (directory / member.name).write_bytes(tar.extractfile(member).read())
         before = {path.name: path.read_bytes() for path in directory.iterdir()}
         edit(directory)
         changed = [
@@ -360,6 +370,8 @@ def edit_remote_specs(host: str, folder: str, edit: Callable[[Path], None]) -> l
             if before.get(path.name) != path.read_bytes()
         ]
         if changed:
+            if remote_folder is None:
+                remote_folder = _resolve(host, folder, create=True)
             uploaded = _ssh(
                 host, EXTRACT, remote_folder,
                 input_data=project.archive(directory, changed, strip_remote=False),

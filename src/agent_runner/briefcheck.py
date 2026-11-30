@@ -134,7 +134,15 @@ def _choose(options: dict[str, str]) -> str:
 def review_brief(
     folder: Path, *, run_check: Optional[Callable[[Path], Assessment]] = None,
 ) -> bool:
-    """Check the brief and let the user revise it; return whether to start the run."""
+    """Check the brief and let the user revise it; return whether to start the run.
+
+    Without a brief, the user first writes one in the editor.
+    """
+    if find_task(folder) is None:
+        if not editing.interactive():
+            raise RuntimeError(f"{folder} has no TASK.md to check")
+        print("No TASK.md yet. Opening your editor to write one; it is checked next.")
+        editing.edit_task(folder)
     if run_check is None:
         run_check = partial(assess, command=check_command(folder))
     assessment = run_check(folder)
@@ -169,7 +177,7 @@ def review_brief(
             task.write_text(assessment.suggestion + "\n", encoding="utf-8")
             print(f"Wrote the suggested brief to {task.name}. Opening it to adjust the (confirm) items.")
         try:
-            editing.edit_task(folder)
+            editing.edit_task(folder, reference=assessment.text)
         except editing.EditCancelled as error:
             print(f"agent-run: {error}")
         print("Brief updated. Choose [r] to check it again or [c] to continue.")

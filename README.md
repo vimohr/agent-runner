@@ -99,9 +99,20 @@ missing goal, deliverables, success criteria, scope, benchmarks, or resource
 limits, judges feasibility, and suggests a revised brief with the choices you
 must confirm marked "(confirm)". It ends with `VERDICT: GOOD`,
 `NEEDS CHANGES`, or `UNCLEAR`. You can then continue, edit `TASK.md`, start
-from the suggested brief, check again, or abort. For a remote-only project the
-brief is fetched, checked locally, and uploaded only if you changed it. Without
-a terminal, the run starts only on `VERDICT: GOOD`.
+from the suggested brief, check again, or abort. When you edit the brief, the
+full assessment is shown below your text in a comment, so you can copy from it.
+The comment is not saved.
+
+Without a `TASK.md`, your editor opens to write one first, and that brief is
+checked. For a remote-only project the brief is fetched, checked locally, and
+uploaded only if you changed it. A missing remote folder is created then, so a
+new project can start with a single command:
+
+```sh
+agent-run --ssh=99problems --folder=/scratch/me/new_project --checkprompt
+```
+
+Without a terminal, the run starts only on `VERDICT: GOOD`.
 
 ### A research-first workflow
 

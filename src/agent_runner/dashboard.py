@@ -24,6 +24,7 @@ TURNS = {
     "assess": ("Investigation", "Supervisor"),
     "write": ("Manuscript", "Researcher"),
     "supervise": ("Manuscript", "Supervisor"),
+    "edit": ("Manuscript", "Editor"),
     "review": ("Independent review", "Reviewer"),
 }
 

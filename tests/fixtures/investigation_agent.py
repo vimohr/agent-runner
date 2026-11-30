@@ -46,8 +46,15 @@ if investigating:
 else:
     assert "Target journal: Journal of Testing" in prompt
     assert "supplied by the human authors at submission" in prompt
-    if role == "researcher":
+    if role == "researcher" and "Make one editing pass" in prompt:
+        assert "STATUS: READY" in feedback.read_text()
+        assert "Write for a physicist outside the subfield" in prompt
+        Path("paper.tex").write_text("Both routes were checked, edited.")
+        pdf.write_bytes(b"%PDF-1.4\n" + b"y" * 1000)
+        role = "editor"
+    elif role == "researcher":
         assert "STATUS: WRITE" in feedback.read_text()
+        assert "Before drafting, write outline.md" in prompt
         assert "research.md" in prompt
         assert "Routes A and B checked" in record.read_text()
         if "interrupted writer" not in history:
@@ -55,12 +62,15 @@ else:
                 stream.write("interrupted writer\n")
             print("writer stopped before creating PDF", file=sys.stderr)
             sys.exit(1)
+        Path("outline.md").write_text("Message: both routes work.\n")
         Path("paper.tex").write_text("Both routes were checked.")
         pdf.write_bytes(b"%PDF-1.4\n" + b"x" * 1000)
     elif role == "supervisor":
+        assert "Request cuts as readily as additions" in prompt
         assert pdf.exists() and not feedback.exists()
         feedback.write_text("STATUS: READY\n")
     elif role == "reviewer":
+        assert "Clarity for the journal's broad readership" in prompt
         assert pdf.exists() and not feedback.exists()
         assert not Path("reviewer-feedback.md").exists()
         Path("reviewer-feedback.md").write_text("STATUS: ACCEPT\n")

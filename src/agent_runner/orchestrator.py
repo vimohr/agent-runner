@@ -105,12 +105,77 @@ PLAN_INSTRUCTION = (
     "results. These rules take precedence over conflicting instructions below."
 )
 
-WRITING_INSTRUCTION = (
+OUTLINE_FILENAME = "outline.md"
+
+RESEARCH_DONE_INSTRUCTION = (
     "The research phase is over. The paper presents the evidence in research.md "
-    "and the project files for the target journal. Do not start new lines of "
-    "research while writing. Small checks needed for correctness are fine. "
-    "Concentrate on changes that matter for correctness and for the reader's "
-    "understanding, not on endless polish."
+    "and the project files. Do not start new lines of research while writing. "
+    "Small checks needed for correctness are fine."
+)
+
+WRITING_STANDARDS = (
+    "Write for a physicist outside the subfield who reads the target journal.\n"
+    f"Before drafting, write {OUTLINE_FILENAME} if it does not exist, and keep it "
+    "current: the paper's message in one sentence, the three to five key results "
+    "in order of importance, the figure or table that carries each key result "
+    "(including a schematic of the setup or method), and a target length for the "
+    "main text. Follow the journal's length norms. A regular article usually has "
+    "4000 to 7000 words of main text. Build the paper around the outline. Move "
+    "results that do not support its message to an appendix or the supplement, or "
+    "leave them out.\n"
+    "Writing standards:\n"
+    "- Open the abstract and introduction with the question and why it matters. "
+    "A reader should know the main finding after the abstract.\n"
+    "- Define every term before using it. Use standard terminology, never working "
+    "names from research.md, file names, or variable names.\n"
+    "- In the text, give numbers to the precision the argument needs, usually two "
+    "or three significant figures. Put full-precision values in tables, "
+    "appendices, or the supplement, and do not repeat a number across sections.\n"
+    "- Keep implementation details such as random seeds, optimizer settings, "
+    "parameter bounds, file names, and software credits in the methods section, "
+    "an appendix, or the supplement.\n"
+    "- Start each paragraph with its point, then support it. Discuss prior work in "
+    "the introduction and discussion rather than in the middle of the results, "
+    "unless the comparison is itself a result.\n"
+    "- Keep figure captions to about 60 words. Describe what is shown rather than "
+    "repeating the results.\n"
+    "- End with a short conclusion that states what was learned and what remains open.\n"
+    "- Vary sentence length and connect related ideas so that the text reads as an "
+    "argument, not a list of operations.\n"
+    "When revising, resolve each request with as little text as possible. Do not "
+    "answer criticism with caveats that a first-time reader would not need, and "
+    "cut material that no longer serves the message. A revision should not make "
+    "the paper longer unless the requested change requires it."
+)
+
+EDITING_INSTRUCTION = (
+    "The supervisor has approved the paper. Make one editing pass before it goes "
+    "to the referee. Do not change the science, the results, or the conclusions, "
+    "and do not start new calculations. Remove repetition and numbers the argument "
+    "does not need, move implementation details to the methods section, an "
+    "appendix, or the supplement, define every term before its first use, shorten "
+    "long captions, and check that the abstract, introduction, and conclusion "
+    "state the same message. Feedback files are already addressed; read them only "
+    "for context. The paper must end no longer than it started. Recompile the PDF. "
+    "These instructions take precedence over conflicting instructions below."
+)
+
+MANUSCRIPT_REVIEW_INSTRUCTION = (
+    "Judge the paper as a reader of the target journal outside the subfield would. "
+    "Besides correctness, assess whether the main finding is clear from the "
+    f"abstract, whether the paper follows a sound {OUTLINE_FILENAME}, whether every "
+    "term is defined before use, whether the text is free of working names, "
+    "unneeded precision, and implementation detail, and whether its length suits "
+    "the journal. Request cuts as readily as additions. Do not request caveats or "
+    "citations that only anticipate unlikely objections. Use STATUS: READY when the "
+    "paper is correct and clear. Do not hold it back for further polish."
+)
+
+REFEREE_READABILITY_INSTRUCTION = (
+    "Clarity for the journal's broad readership is part of your assessment. Note "
+    "where the message is hard to find, terms are undefined, detail obscures the "
+    "argument, or the paper is longer than its content needs. Requests to shorten "
+    "or restructure are legitimate referee requests."
 )
 
 AUTHORSHIP_INSTRUCTION = (
@@ -547,7 +612,8 @@ def project_prompt(template: str, *, investigating: bool, paper_mode: bool,
     )
 
 
-def run_researcher(iteration: int, *, investigating: bool = False, paper_mode: bool = False) -> str:
+def run_researcher(iteration: int, *, investigating: bool = False, paper_mode: bool = False,
+                   editing: bool = False) -> str:
     feedback_instruction = (
         "Read feedback.md and reviewer-feedback.md when present. "
         "Supervisor feedback takes priority if the two conflict."
@@ -572,13 +638,20 @@ that apply to your current phase of work."""
     if investigating:
         guidance = [RESEARCH_PACE_INSTRUCTION]
     else:
-        guidance = [AUTHORSHIP_INSTRUCTION] if paper_mode else [WRITING_INSTRUCTION, AUTHORSHIP_INSTRUCTION]
+        guidance = [WRITING_STANDARDS, AUTHORSHIP_INSTRUCTION]
+        if editing:
+            guidance.insert(0, EDITING_INSTRUCTION)
+        if not paper_mode:
+            guidance.insert(0, RESEARCH_DONE_INSTRUCTION)
     name = "investigation_prompt" if investigating else "researcher_prompt"
     prompt = project_prompt(
         prompt_for(COMMANDS, name), investigating=investigating, paper_mode=paper_mode,
         guidance=guidance, feedback_instruction=feedback_instruction,
     )
-    label = "researcher (investigation)" if investigating else "researcher"
+    if investigating:
+        label = "researcher (investigation)"
+    else:
+        label = "researcher (editing)" if editing else "researcher"
     if not investigating:
         prompt = journal_instruction(COMMANDS.journal, paper_mode=paper_mode) + prompt
 
@@ -601,7 +674,9 @@ def run_supervisor(iteration: int, *, investigating: bool = False, paper_mode: b
     if investigating:
         guidance = [PLAN_INSTRUCTION]
     else:
-        guidance = [AUTHORSHIP_INSTRUCTION] if paper_mode else [WRITING_INSTRUCTION, AUTHORSHIP_INSTRUCTION]
+        guidance = [MANUSCRIPT_REVIEW_INSTRUCTION, AUTHORSHIP_INSTRUCTION]
+        if not paper_mode:
+            guidance.insert(0, RESEARCH_DONE_INSTRUCTION)
     name = "investigation_supervisor_prompt" if investigating else "supervisor_prompt"
     prompt = project_prompt(
         prompt_for(COMMANDS, name), investigating=investigating, paper_mode=paper_mode,
@@ -632,7 +707,8 @@ def run_reviewer(iteration: int, *, paper_mode: bool = False) -> str:
         raise RuntimeError("Agent commands have not been configured")
     reviewer_prompt = prompt_for(COMMANDS, "reviewer_prompt")
     prompt = journal_instruction(COMMANDS.journal, paper_mode=paper_mode) + render_prompt(
-        reviewer_prompt, guidance=[AUTHORSHIP_INSTRUCTION], pdf_path=pdf_project_path(),
+        reviewer_prompt, guidance=[REFEREE_READABILITY_INSTRUCTION, AUTHORSHIP_INSTRUCTION],
+        pdf_path=pdf_project_path(),
     )
     return run_with_capacity_retry(
         [*reviewer_command_for(COMMANDS), prompt],
@@ -773,8 +849,16 @@ def advance(step: str, iteration: int, progress: Progress, *, paper_mode: bool) 
     if step == "write":
         run_researcher(iteration, paper_mode=paper_mode)
         validate_pdf()
+        if not (ROOT / OUTLINE_FILENAME).is_file():
+            print(f"agent-run: the writer did not create {OUTLINE_FILENAME}.", file=sys.stderr)
         commit_researcher_changes(iteration)
         return "supervise"
+
+    if step == "edit":
+        run_researcher(iteration, paper_mode=paper_mode, editing=True)
+        validate_pdf()
+        commit_researcher_changes(iteration)
+        return "review"
 
     validate_pdf()
     # A fresh supervisor or referee must never inherit its own partial report.
@@ -786,7 +870,7 @@ def advance(step: str, iteration: int, progress: Progress, *, paper_mode: bool) 
         print(f"Manuscript supervisor: {decision}")
         if decision == "READY":
             progress.revisions = 0
-            return "review"
+            return "edit"
         if decision == "RESEARCH":
             if not research_budget_used(progress):
                 progress.revisions = 0
@@ -802,7 +886,7 @@ def advance(step: str, iteration: int, progress: Progress, *, paper_mode: bool) 
                 "sending the draft to the referee."
             )
             progress.revisions = 0
-            return "review"
+            return "edit"
         return "write"
 
     REVIEWER_FEEDBACK.unlink(missing_ok=True)

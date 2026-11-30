@@ -74,7 +74,7 @@ exist, `TASK.md` takes precedence.
 | Stage | Work and handoff | Decision |
 | --- | --- | --- |
 | Investigation | The supervisor keeps the research plan in `plan.md`. The researcher works through it one step per turn and records methods, findings, limitations, and links to supporting evidence in `research.md`. The supervisor checks that evidence and writes `feedback.md`. | `CONTINUE` names the next plan item. `WRITE` is accepted only when every plan item is done or marked not achievable. |
-| Manuscript | The researcher writes or revises the editable paper and generates the PDF. The supervisor checks the draft against the evidence. | `REVISE` returns to drafting. In research mode, `RESEARCH` reopens the investigation. `READY` sends the paper for independent review. |
+| Manuscript | The researcher first writes `outline.md`, then writes or revises the editable paper and generates the PDF. The supervisor checks the draft against the evidence and for clarity. After `READY`, one editing turn tightens the text without changing the science. | `REVISE` returns to drafting. In research mode, `RESEARCH` reopens the investigation. `READY` leads to the editing turn and then independent review. |
 | Independent review | The referee reads the draft, can inspect the evidence, and writes `reviewer-feedback.md`. | `REVISE` and `REJECT` return to the author and supervisor. `ACCEPT` completes the run. |
 
 Each decision is the final line of the corresponding report, for example
@@ -88,7 +88,7 @@ Add `--checkprompt` to have an agent assess the brief before the run starts:
 
 ```sh
 agent-run path/to/project --checkprompt
-agent-run --ssh=99problems --folder=/scratch/me/project --checkprompt
+agent-run --ssh=cluster --folder=~/projects/project --checkprompt
 ```
 
 The check runs on your machine with the project's supervisor command, or the
@@ -109,7 +109,7 @@ uploaded only if you changed it. A missing remote folder is created then, so a
 new project can start with a single command:
 
 ```sh
-agent-run --ssh=99problems --folder=/scratch/me/new_project --checkprompt
+agent-run --ssh=cluster --folder=~/projects/new_project --checkprompt
 ```
 
 Without a terminal, the run starts only on `VERDICT: GOOD`.
@@ -151,6 +151,18 @@ journal.
   | `max_reviews` | 4 | The run stops with a failure email after this many referee reports without `ACCEPT`. Raise it and resume to continue. |
 
   The counts are stored in the checkpoint and survive a resume.
+- **Readable papers.** Writing turns follow fixed standards. The writer keeps
+  `outline.md` with the one-sentence message, the key results in order of
+  importance, the figure for each (including a schematic), and a target length
+  (usually 4000 to 7000 words of main text). The rules: motivation first in the
+  abstract and introduction, every term defined before use and no working
+  names, two or three significant figures in the text, implementation details
+  in the methods, appendices, or supplement, paragraphs that start with their
+  point, captions of about 60 words, and a short conclusion. Revisions should
+  not make the paper longer unless a change requires it. The supervisor and
+  referee judge clarity and length for a broad readership and may ask for
+  cuts. After the supervisor's `READY`, one editing turn removes repetition and
+  detail before the referee sees the paper, and the paper may not grow.
 - **Author details.** All writing and review agents are told that author names,
   affiliations, conflict-of-interest and funding statements, and the authors'
   own AI-use verification are supplied by the human authors. Placeholders for
@@ -170,8 +182,8 @@ Keep the task and settings in a local folder and let `agent-run` start the
 run on the cluster:
 
 ```sh
-agent-run init ~/agent-runs/project --ssh=99problems \
-    --remote-folder=/scratch/you/project --email="you@example.com"
+agent-run init ~/agent-runs/project --ssh=cluster \
+    --remote-folder=~/projects/project --email="you@example.com"
 agent-run ~/agent-runs/project
 # later: revise the brief or agents while the job runs
 agent-run update ~/agent-runs/project
@@ -197,7 +209,7 @@ later work by the agents. `.agent-run`, `.git`, `.venv`, `__pycache__`, and
 You can also name the host and remote folder directly, without a local folder:
 
 ```sh
-agent-run --ssh=99problems --folder=/scratch/you/project --email="you@example.com"
+agent-run --ssh=cluster --folder=~/projects/project --email="you@example.com"
 ```
 
 The command connects to the host, changes to the folder, and runs `agent-run .`
@@ -318,7 +330,7 @@ files to the cluster, where the running job picks them up at its next turn.
 For a project that exists only on the cluster, name the host and folder:
 
 ```sh
-agent-run update --ssh=99problems --folder=/scratch/you/project
+agent-run update --ssh=cluster --folder=~/projects/project
 ```
 
 This downloads `TASK.md` and `agent-run.json` to a temporary folder, opens them

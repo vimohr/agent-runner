@@ -70,11 +70,11 @@ class ReviewLoopTests(unittest.TestCase):
             self.assertEqual((root / ".agent-run/turns").read_text().splitlines(), [
                 "investigation researcher", "investigation supervisor",
                 "investigation researcher", "investigation supervisor",
-                "interrupted writer", "paper researcher", "paper supervisor", "paper reviewer",
+                "interrupted writer", "paper researcher", "paper supervisor", "paper editor", "paper reviewer",
             ])
             tracked = subprocess.check_output(["git", "ls-files"], cwd=root, text=True)
             self.assertEqual(set(tracked.splitlines()), {
-                "task.md", "research.md", "plan.md", "counts.csv", "paper.tex", "paper.pdf",
+                "task.md", "research.md", "plan.md", "counts.csv", "outline.md", "paper.tex", "paper.pdf",
             })
             self.assertEqual((root / "reviewer-feedback.md").read_text(), "STATUS: ACCEPT\n")
 
@@ -110,9 +110,10 @@ class ReviewLoopTests(unittest.TestCase):
                 orchestrator.main(root, commands)
             self.assertEqual(calls, [
                 "researcher (investigation)", "supervisor (investigation)",
-                "researcher", "supervisor", "reviewer", "researcher", "supervisor",
+                "researcher", "supervisor", "researcher (editing)", "reviewer",
+                "researcher", "supervisor",
                 "researcher (investigation)", "supervisor (investigation)",
-                "researcher", "supervisor", "reviewer",
+                "researcher", "supervisor", "researcher (editing)", "reviewer",
             ])
 
     def test_missing_evidence_or_invalid_approval_keeps_the_pending_turn(self):
@@ -190,13 +191,15 @@ class ReviewLoopTests(unittest.TestCase):
 
             self.assertEqual(
                 [role for role, _ in calls],
-                ["author", "supervisor", "author", "supervisor", "referee",
-                 "author", "supervisor", "referee", "author", "supervisor",
-                 "referee"],
+                ["author", "supervisor", "author", "supervisor", "author", "referee",
+                 "author", "supervisor", "author", "referee", "author", "supervisor",
+                 "author", "referee"],
             )
-            self.assertIn("reviewer-feedback.md", calls[5][1])
+            self.assertIn("Make one editing pass", calls[4][1])
+            self.assertNotIn("Make one editing pass", calls[2][1])
             self.assertIn("reviewer-feedback.md", calls[6][1])
-            self.assertIn("Supervisor feedback takes priority", calls[5][1])
+            self.assertIn("reviewer-feedback.md", calls[7][1])
+            self.assertIn("Supervisor feedback takes priority", calls[6][1])
             self.assertEqual(
                 (root / "reviewer-feedback.md").read_text().splitlines()[-1],
                 "STATUS: ACCEPT",
@@ -301,7 +304,7 @@ class ResearchBudgetTests(unittest.TestCase):
                 feedback = root / "feedback.md"
                 self.feedback_seen.append(feedback.read_text() if feedback.exists() else "")
                 (root / "research.md").write_text("Findings.")
-            elif label == "researcher":
+            elif label.startswith("researcher"):
                 (root / "paper.pdf").write_bytes(b"%PDF-1.4\n" + b"x" * 1000)
             else:
                 if label == "supervisor (investigation)":
@@ -323,7 +326,7 @@ class ResearchBudgetTests(unittest.TestCase):
         self.assertEqual(self.calls, [
             "researcher (investigation)", "supervisor (investigation)",
             "researcher (investigation)", "supervisor (investigation)",
-            "researcher", "supervisor", "reviewer",
+            "researcher", "supervisor", "researcher (editing)", "reviewer",
         ])
         prompt = self.prompts["supervisor (investigation)"]
         self.assertIn("You own plan.md", prompt)
@@ -344,7 +347,7 @@ class ResearchBudgetTests(unittest.TestCase):
         self.run_project(["CONTINUE", "CONTINUE", "READY", "ACCEPT"],
                          plans=["- [ ] Scan\n"] * 2, max_research_rounds=2)
         self.assertEqual(self.calls.count("researcher (investigation)"), 2)
-        self.assertEqual(self.calls[-3:], ["researcher", "supervisor", "reviewer"])
+        self.assertEqual(self.calls[-4:], ["researcher", "supervisor", "researcher (editing)", "reviewer"])
 
     def test_research_request_after_budget_becomes_a_revision(self):
         self.run_project(["WRITE", "RESEARCH", "READY", "ACCEPT"],
@@ -353,7 +356,8 @@ class ResearchBudgetTests(unittest.TestCase):
 
     def test_endless_revisions_go_to_the_referee(self):
         self.run_project(["REVISE", "REVISE", "ACCEPT"], paper_mode=True, max_revision_rounds=2)
-        self.assertEqual(self.calls, ["researcher", "supervisor", "researcher", "supervisor", "reviewer"])
+        self.assertEqual(self.calls, ["researcher", "supervisor", "researcher", "supervisor",
+                                      "researcher (editing)", "reviewer"])
         self.assertIn("After 2 consecutive REVISE", self.prompts["supervisor"])
         self.assertIn("supplied by the human authors", self.prompts["supervisor"])
         self.assertIn("supplied by the human authors", self.prompts["reviewer"])
@@ -364,6 +368,24 @@ class ResearchBudgetTests(unittest.TestCase):
         state = json.loads((self.root / ".agent-run/workflow.json").read_text())
         self.assertEqual(state["step"], "review")
         self.assertEqual(state["reviews"], 1)
+
+    def test_missing_outline_is_reported_and_editing_precedes_review(self):
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.run_project(["READY", "ACCEPT"], paper_mode=True)
+        self.assertIn("did not create outline.md", stderr.getvalue())
+        self.assertEqual(self.calls, ["researcher", "supervisor", "researcher (editing)", "reviewer"])
+        editing = self.prompts["researcher (editing)"]
+        self.assertLess(editing.index("Make one editing pass"), editing.index("Write for a physicist"))
+        self.assertIn("Before drafting, write outline.md", self.prompts["researcher"])
+        self.assertIn("Request cuts as readily as additions", self.prompts["supervisor"])
+        self.assertIn("Requests to shorten", self.prompts["reviewer"])
+
+    def test_resume_at_the_editing_step(self):
+        from agent_runner.checkpoint import load_checkpoint
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "workflow.json"
+            path.write_text(json.dumps({"step": "edit", "pdf": "paper.pdf", "mode": "paper"}))
+            self.assertEqual(load_checkpoint(path, "paper", "paper")[0], "edit")
 
     def test_old_checkpoints_resume_with_empty_counters(self):
         from agent_runner.checkpoint import load_checkpoint, save_checkpoint

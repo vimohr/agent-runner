@@ -42,7 +42,7 @@ def load_checkpoint(
         state = json.loads(path.read_text(encoding="utf-8"))
         step = state["step"]
         pdf = Path(state["pdf"])
-        if step not in ("investigate", "assess", "write", "supervise", "review"):
+        if step not in ("investigate", "assess", "write", "supervise", "edit", "review"):
             raise ValueError("unknown workflow step")
         if pdf.is_absolute() or ".." in pdf.parts or pdf.name not in PDF_FILENAMES:
             raise ValueError("invalid manuscript path")

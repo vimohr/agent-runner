@@ -163,6 +163,9 @@ journal.
   referee judge clarity and length for a broad readership and may ask for
   cuts. After the supervisor's `READY`, one editing turn removes repetition and
   detail before the referee sees the paper, and the paper may not grow.
+  [WRITING_GUIDE.md](WRITING_GUIDE.md) gives the full set of writing and
+  figure rules. It is a reference for authors and editing agents; the runner's
+  prompts do not cite it yet.
 - **Author details.** All writing and review agents are told that author names,
   affiliations, conflict-of-interest and funding statements, and the authors'
   own AI-use verification are supplied by the human authors. Placeholders for

@@ -61,6 +61,15 @@ class AssessmentTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "not installed here"):
             briefcheck.assess(self.folder, ("no-such-agent-command",))
 
+    def test_codex_may_run_outside_a_git_repository(self):
+        self.assertEqual(
+            briefcheck.check_invocation(("/usr/bin/codex", "exec", "--model", "m")),
+            ["/usr/bin/codex", "exec", "--skip-git-repo-check", "--model", "m"],
+        )
+        self.assertEqual(briefcheck.check_invocation(("claude", "-p")), ["claude", "-p"])
+        already = ("codex", "exec", "--skip-git-repo-check")
+        self.assertEqual(briefcheck.check_invocation(already), list(already))
+
     def test_project_supervisor_is_used_when_configured(self):
         self.assertEqual(briefcheck.check_command(self.folder)[0], "claude")
         (self.folder / "agent-run.json").write_text(json.dumps({

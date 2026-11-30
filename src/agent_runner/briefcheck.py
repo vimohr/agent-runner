@@ -75,6 +75,15 @@ def check_command(folder: Path) -> tuple[str, ...]:
     return default_command("supervisor")
 
 
+def check_invocation(command: Sequence[str]) -> list[str]:
+    """Adapt the command to run in a folder that may not be a Git repository."""
+    command = list(command)
+    if Path(command[0]).name == "codex" and "exec" in command and "--skip-git-repo-check" not in command:
+        # Codex refuses untrusted folders, such as a fresh project or a fetched copy.
+        command.insert(command.index("exec") + 1, "--skip-git-repo-check")
+    return command
+
+
 def parse_assessment(text: str) -> Assessment:
     verdicts = VERDICT.findall(text)
     suggestion = SUGGESTION.search(text)
@@ -97,7 +106,8 @@ def assess(folder: Path, command: Sequence[str]) -> Assessment:
     prompt = CHECK_PROMPT.format(task_name=task.name, brief=task.read_text(encoding="utf-8").strip())
     print(f"Checking {task.name} with {command[0]}. This can take a few minutes.", flush=True)
     result = subprocess.run(
-        [*command, prompt], cwd=folder, text=True, capture_output=True, check=False,
+        [*check_invocation(command), prompt], cwd=folder, text=True,
+        stdin=subprocess.DEVNULL, capture_output=True, check=False,
     )
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip().splitlines()[-5:]

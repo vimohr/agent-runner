@@ -281,6 +281,32 @@ class ReviewLoopTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "must end"):
                 orchestrator.validate_decision(path, "Reviewer", {"ACCEPT", "REVISE"})
 
+    def test_status_given_only_in_final_message_is_recovered(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "feedback.md"
+            path.write_text("# Assessment\nNext is A3.\n")
+            with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                decision = orchestrator.validate_decision(
+                    path, "Supervisor", {"CONTINUE", "WRITE"}, "Next is A3.\n\nSTATUS: CONTINUE\n",
+                )
+            self.assertEqual(decision, "CONTINUE")
+            self.assertTrue(path.read_text().endswith("Next is A3.\n\n\nSTATUS: CONTINUE\n"))
+            self.assertIn("final message", stderr.getvalue())
+
+    def test_status_is_not_recovered_when_invalid_or_already_present(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "feedback.md"
+            statuses = {"CONTINUE", "WRITE"}
+            for text, output in [
+                ("Report\n", "STATUS: READY\n"),
+                ("Report\n", "STATUS: CONTINUE\nmore text\n"),
+                ("STATUS: WRITE\nMore\n", "STATUS: CONTINUE\n"),
+            ]:
+                path.write_text(text)
+                with self.assertRaisesRegex(RuntimeError, "must end"):
+                    orchestrator.validate_decision(path, "Supervisor", statuses, output)
+                self.assertEqual(path.read_text(), text)
+
 
 class ResearchBudgetTests(unittest.TestCase):
     """Scripted agents: each supervisor or referee turn pops its next decision."""

@@ -518,12 +518,37 @@ def commit_researcher_changes(iteration: int, *, investigating: bool = False) ->
     )
 
 
-def validate_decision(path: Path, role: str, statuses: set[str]) -> str:
+def recover_status(path: Path, lines: list[str], output: Optional[str], statuses: set[str]) -> list[str]:
+    """Append a decision the agent gave only in its final message.
+
+    Agents occasionally rewrite their report and put the STATUS line only in
+    their reply. This applies only when the file has no STATUS line at all.
+    """
+    if not isinstance(output, str) or any(line.strip().startswith("STATUS:") for line in lines):
+        return lines
+    replies = [line.strip() for line in output.splitlines() if line.strip()]
+    match = re.fullmatch(r"STATUS: ([A-Z]+)", replies[-1]) if replies else None
+    if match is None or match.group(1) not in statuses:
+        return lines
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(f"\n\n{replies[-1]}\n")
+    print(
+        f"agent-run: {path.name} had no STATUS line; using {replies[-1]} "
+        "from the agent's final message.", file=sys.stderr,
+    )
+    return [*lines, replies[-1]]
+
+
+def validate_decision(
+    path: Path, role: str, statuses: set[str], output: Optional[str] = None,
+) -> str:
+    """Return the decision that ends ``path``, recovering it from ``output`` if missing."""
     if not path.is_file():
         raise RuntimeError(f"{role} did not create {path.name}")
     lines = path.read_text(encoding="utf-8").strip().splitlines()
     if not lines:
         raise RuntimeError(f"{path.name} is empty")
+    lines = recover_status(path, lines, output, statuses)
     match = re.fullmatch(r"STATUS: ([A-Z]+)", lines[-1].strip())
     if match is None or match.group(1) not in statuses:
         raise RuntimeError(
@@ -535,9 +560,9 @@ def validate_decision(path: Path, role: str, statuses: set[str]) -> str:
     return match.group(1)
 
 
-def validate_reviewer_feedback() -> str:
+def validate_reviewer_feedback(output: Optional[str] = None) -> str:
     return validate_decision(
-        REVIEWER_FEEDBACK, "Reviewer", {"ACCEPT", "REVISE", "REJECT"}
+        REVIEWER_FEEDBACK, "Reviewer", {"ACCEPT", "REVISE", "REJECT"}, output
     )
 
 
@@ -822,8 +847,8 @@ def advance(step: str, iteration: int, progress: Progress, *, paper_mode: bool) 
     if step == "assess":
         validate_research()
         FEEDBACK.unlink(missing_ok=True)
-        run_supervisor(iteration, investigating=True)
-        decision = validate_decision(FEEDBACK, "Supervisor", {"CONTINUE", "WRITE"})
+        output = run_supervisor(iteration, investigating=True)
+        decision = validate_decision(FEEDBACK, "Supervisor", {"CONTINUE", "WRITE"}, output)
         print(f"Research supervisor: {decision}")
         open_items = open_plan_items()
         if decision == "WRITE" and open_items == []:
@@ -864,9 +889,9 @@ def advance(step: str, iteration: int, progress: Progress, *, paper_mode: bool) 
     # A fresh supervisor or referee must never inherit its own partial report.
     FEEDBACK.unlink(missing_ok=True)
     if step == "supervise":
-        run_supervisor(iteration, paper_mode=paper_mode)
+        output = run_supervisor(iteration, paper_mode=paper_mode)
         statuses = {"READY", "REVISE"} if paper_mode else {"READY", "REVISE", "RESEARCH"}
-        decision = validate_decision(FEEDBACK, "Supervisor", statuses)
+        decision = validate_decision(FEEDBACK, "Supervisor", statuses, output)
         print(f"Manuscript supervisor: {decision}")
         if decision == "READY":
             progress.revisions = 0
@@ -890,8 +915,8 @@ def advance(step: str, iteration: int, progress: Progress, *, paper_mode: bool) 
         return "write"
 
     REVIEWER_FEEDBACK.unlink(missing_ok=True)
-    run_reviewer(iteration, paper_mode=paper_mode)
-    decision = validate_reviewer_feedback()
+    output = run_reviewer(iteration, paper_mode=paper_mode)
+    decision = validate_reviewer_feedback(output)
     print(f"Independent reviewer: {decision}")
     if decision == "ACCEPT":
         return "accepted"

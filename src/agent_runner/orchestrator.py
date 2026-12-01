@@ -484,38 +484,27 @@ def commit_researcher_changes(iteration: int, *, investigating: bool = False) ->
             }
         ]
 
+    def git_with_paths(*git_args: str, paths: list[str]) -> None:
+        # Pass paths on stdin: thousands of output files exceed the argument limit.
+        subprocess.run(
+            ["git", *git_args, "--pathspec-from-file=-", "--pathspec-file-nul"],
+            cwd=ROOT, check=True, input=b"\0".join(os.fsencode(path) for path in paths),
+        )
+
     # Git reports explicitly excluded ignored paths as an error to `git add`.
     # Enumerate tracked and non-ignored untracked files instead.
     paths = researcher_paths(
         "ls-files", "-z", "--cached", "--others", "--exclude-standard",
     )
     if paths:
-        subprocess.run(["git", "add", "-A", "--", *paths], cwd=ROOT, check=True)
+        git_with_paths("add", "-A", paths=paths)
     staged_paths = researcher_paths("diff", "--cached", "--name-only", "-z")
     if not staged_paths:
         print("No researcher changes to commit.")
         return
-    changes = subprocess.run(
-        ["git", "diff", "--cached", "--quiet", "--", *staged_paths],
-        cwd=ROOT,
-        check=False,
-    )
-    if changes.returncode == 0:
-        print("No researcher changes to commit.")
-        return
-    if changes.returncode != 1:
-        raise RuntimeError("Could not inspect staged researcher changes")
 
     subject = "update investigation" if investigating else "update paper"
-    subprocess.run(
-        [
-            "git", "commit", "--only",
-            "-m", f"Researcher: {subject}",
-            "--", *staged_paths,
-        ],
-        cwd=ROOT,
-        check=True,
-    )
+    git_with_paths("commit", "--only", "-m", f"Researcher: {subject}", paths=staged_paths)
 
 
 def recover_status(path: Path, lines: list[str], output: Optional[str], statuses: set[str]) -> list[str]:

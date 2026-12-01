@@ -49,6 +49,26 @@ class ConfigurationTests(unittest.TestCase):
                 {".gitignore", "paper.pdf"},
             )
 
+    def test_runner_commits_more_files_than_fit_on_a_command_line(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Test Author"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "author@example.com"], cwd=root, check=True)
+            outputs = root / ("data/" + "nested_run_directory_" * 8)
+            outputs.mkdir(parents=True)
+            # About 3 MB of paths, above the argument limit on Linux and macOS.
+            for index in range(15000):
+                (outputs / f"sample_{index:05d}_{'x' * 40}.json").write_text("{}")
+
+            with patch.object(orchestrator, "ROOT", root):
+                orchestrator.commit_researcher_changes(1, investigating=True)
+
+            committed = subprocess.run(
+                ["git", "ls-files"], cwd=root, check=True, capture_output=True, text=True,
+            ).stdout.splitlines()
+            self.assertEqual(len(committed), 15000)
+
     def test_runner_commits_researcher_files_only(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

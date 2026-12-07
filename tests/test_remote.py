@@ -170,6 +170,28 @@ class GistPoolTests(unittest.TestCase):
         quiet = self.snapshot("other", "Running", updated="2026-11-29T15:00:00+00:00", heartbeat=3600)
         self.assertFalse(remote.slot_is_free(quiet, remote.datetime.fromisoformat(self.NOW)))
 
+    def test_run_waiting_for_jobs_keeps_its_slot(self):
+        slots = {
+            "aaa111": ("agent-run status: cluster:/scratch/other",
+                       self.snapshot("other", "Waiting for jobs")),
+            "bbb222": ("agent-run status: cluster:/scratch/old", self.snapshot("old", "Interrupted")),
+        }
+        choice, _, _ = self.choose(slots)
+        self.assertEqual(choice, "bbb222")
+        del slots["bbb222"]
+        choice, patches, output = self.choose(slots)
+        self.assertIsNone(choice)
+        self.assertEqual(patches, [])
+        self.assertIn("aaa111 (other)", output)
+
+    def test_ended_or_stale_runs_free_their_slot(self):
+        now = remote.datetime.fromisoformat(self.NOW)
+        for status in sorted(remote.FINAL_STATUSES):
+            with self.subTest(status=status):
+                self.assertTrue(remote.slot_is_free(self.snapshot("other", status), now))
+        stale = self.snapshot("other", "Waiting for jobs", updated="2026-11-29T15:00:00+00:00")
+        self.assertTrue(remote.slot_is_free(stale, now))
+
     def test_all_busy_returns_none_and_names_the_holders(self):
         slots = {"aaa111": ("agent-run status: cluster:/scratch/other", self.snapshot("other", "Running"))}
         choice, patches, output = self.choose(slots)

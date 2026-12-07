@@ -264,10 +264,12 @@ Without `--status-gist`, the command then takes the pool Gist that already
 belongs to the project: its description is `agent-run status: HOST:/folder`, or,
 for a Gist without such a description, its feed shows the project's folder name.
 Otherwise it takes a free Gist and sets its description to the project. A Gist
-is free unless its last status is `Running` and it was updated within the last
-30 minutes (or three heartbeat intervals, if longer), so the Gist of a killed
-run becomes available again. If every pool Gist is busy, the command names the
-projects holding them, creates a Gist for the project, and appends it to
+is free once its run has ended (last status `Accepted`, `Interrupted`, or
+`Stopped`) or its last update is more than 30 minutes old (or three heartbeat
+intervals, if longer). A run that is waiting for background jobs therefore
+keeps its Gist, and the Gist of a killed run becomes available again. If every
+pool Gist is busy, the command names the projects holding them, creates a Gist
+for the project, and appends it to
 `status_gists` so that later runs can recycle it. A Gist the command creates
 without a configured pool starts the pool the same way.
 

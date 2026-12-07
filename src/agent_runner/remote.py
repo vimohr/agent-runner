@@ -21,8 +21,11 @@ DASHBOARD_URL_ENV = "AGENT_RUN_DASHBOARD_URL"
 GIST_DESCRIPTION_PREFIX = "agent-run status: "
 # Local settings; "status_gists" lists reusable dashboard Gists.
 SETTINGS_PATH = ".config/agent-run/settings.json"
-# A "Running" feed this quiet belongs to a run that was killed.
+# A live feed this quiet belongs to a run that was killed.
 STALE_SECONDS = 30 * 60
+# Statuses the runner writes when it exits. Any other status, such as
+# "Waiting for jobs", belongs to a live run.
+FINAL_STATUSES = frozenset({"Accepted", "Interrupted", "Stopped"})
 
 # Expands a leading "~/" remotely, then prints the installed runner version,
 # whether the runner has used the folder before, and the absolute path.
@@ -215,9 +218,9 @@ def _read_slot(gist: str) -> tuple[str, dict]:
 
 
 def slot_is_free(snapshot: dict, now: Optional[datetime] = None) -> bool:
-    """A feed is free unless its last event is a recently updated "Running"."""
+    """A feed is free once its run has ended or its updates have gone stale."""
     events = snapshot.get("events") or []
-    if not events or events[-1].get("status") != "Running":
+    if not events or events[-1].get("status") in FINAL_STATUSES:
         return True
     try:
         updated = datetime.fromisoformat(snapshot["updated"])

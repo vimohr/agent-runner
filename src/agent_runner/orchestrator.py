@@ -35,7 +35,10 @@ JOBS_FILENAME = "jobs.json"
 # A recorded job that outlives this is reported to the researcher instead.
 MAX_JOB_WAIT_SECONDS = 72 * 3600
 JOB_POLL_SECONDS = 60
-PLAN_ITEM = re.compile(r"^\s*[-*] \[([ xX~])\]\s*(.*)$")
+# Waits of 2, 4, 8 and 16 seconds between commit attempts.
+COMMIT_ATTEMPTS = 5
+COMMIT_RETRY_SECONDS = 2.0
+PLAN_ITEM =re.compile(r"^\s*[-*] \[([ xX~])\]\s*(.*)$")
 
 COMMANDS: Optional[AgentCommands] = None
 AGENT_TIMEOUT_SECONDS: Optional[float] = None
@@ -470,7 +473,28 @@ def validate_pdf() -> None:
 
 
 def commit_researcher_changes(iteration: int, *, investigating: bool = False) -> None:
-    """Commit project changes while keeping runner and reviewer files out."""
+    """Commit project changes while keeping runner and reviewer files out.
+
+    Background jobs keep writing into the project during the commit, and git
+    fails when a file changes while it is read. Such failures clear within
+    seconds, so the whole commit is retried before the error is raised.
+    """
+    for attempt in range(1, COMMIT_ATTEMPTS + 1):
+        try:
+            _commit_researcher_changes_once(investigating)
+            return
+        except subprocess.CalledProcessError as error:
+            if attempt == COMMIT_ATTEMPTS:
+                raise
+            delay = COMMIT_RETRY_SECONDS * 2 ** (attempt - 1)
+            print(
+                f"agent-run: commit failed ({error}); a background job may be writing "
+                f"files. Retrying in {delay:g}s.", file=sys.stderr, flush=True,
+            )
+            time.sleep(delay)
+
+
+def _commit_researcher_changes_once(investigating: bool) -> None:
     def researcher_paths(*git_args: str) -> list[str]:
         result = subprocess.run(
             ["git", *git_args], cwd=ROOT, check=True, capture_output=True,

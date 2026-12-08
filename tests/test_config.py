@@ -69,6 +69,52 @@ class ConfigurationTests(unittest.TestCase):
             ).stdout.splitlines()
             self.assertEqual(len(committed), 15000)
 
+    def test_commit_retries_when_a_file_changes_during_git_add(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Test Author"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "author@example.com"], cwd=root, check=True)
+            (root / "research.md").write_text("Findings")
+            (root / "job.log").write_text("step 1\n")
+            real_run = subprocess.run
+            failures = []
+
+            def run(command, *args, **kwargs):
+                # Fail the first `git add` the way git does when a job appends to a file.
+                if command[:2] == ["git", "add"] and not failures:
+                    failures.append(command)
+                    (root / "job.log").write_text("step 1\nstep 2\n")
+                    raise subprocess.CalledProcessError(128, command)
+                return real_run(command, *args, **kwargs)
+
+            with patch.object(orchestrator, "ROOT", root), \
+                    patch.object(orchestrator.subprocess, "run", side_effect=run), \
+                    patch.object(orchestrator.time, "sleep") as sleep, \
+                    patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                orchestrator.commit_researcher_changes(1, investigating=True)
+
+            self.assertEqual(len(failures), 1)
+            sleep.assert_called_once_with(orchestrator.COMMIT_RETRY_SECONDS)
+            self.assertIn("Retrying in 2s", stderr.getvalue())
+            log = real_run(
+                ["git", "show", "HEAD:job.log"], cwd=root, check=True, capture_output=True, text=True,
+            ).stdout
+            self.assertEqual(log, "step 1\nstep 2\n")
+
+    def test_commit_raises_after_the_last_attempt(self):
+        failure = subprocess.CalledProcessError(128, ["git", "add"])
+        with patch.object(orchestrator, "_commit_researcher_changes_once", side_effect=failure) as once, \
+                patch.object(orchestrator.time, "sleep") as sleep, \
+                patch("sys.stderr", new_callable=io.StringIO):
+            with self.assertRaises(subprocess.CalledProcessError):
+                orchestrator.commit_researcher_changes(1)
+        self.assertEqual(once.call_count, orchestrator.COMMIT_ATTEMPTS)
+        self.assertEqual(
+            [call.args[0] for call in sleep.call_args_list],
+            [orchestrator.COMMIT_RETRY_SECONDS * 2 ** k for k in range(orchestrator.COMMIT_ATTEMPTS - 1)],
+        )
+
     def test_runner_commits_researcher_files_only(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

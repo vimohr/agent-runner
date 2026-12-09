@@ -48,6 +48,7 @@ def list_runs(cache: GistCache) -> list[dict]:
             runs.append({"id": gist, "error": str(error)})
             continue
         events = snapshot.get("events") or []
+        summary = snapshot.get("summary") or {}
         location = (description[len(remote.GIST_DESCRIPTION_PREFIX):]
                     if description.startswith(remote.GIST_DESCRIPTION_PREFIX) else "")
         runs.append({
@@ -56,6 +57,7 @@ def list_runs(cache: GistCache) -> list[dict]:
             "location": location,
             "status": events[-1].get("status", "") if events else "",
             "updated": snapshot.get("updated", ""),
+            "verdict": summary.get("verdict") or "",
         })
     return runs
 

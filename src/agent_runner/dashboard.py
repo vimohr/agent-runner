@@ -64,6 +64,7 @@ class RunDashboard:
     def __init__(
         self, directory: Path, mode: str, gist: Optional[str], *,
         status_log_tail: bool = False, heartbeat_seconds: float = 30.0,
+        summary: Optional[dict] = None,
     ):
         self.path = directory / "dashboard.html"
         self.project_name = directory.absolute().parent.name
@@ -74,6 +75,8 @@ class RunDashboard:
             deque(maxlen=LOG_TAIL_LINES) if status_log_tail else None
         )
         self.events: list[dict] = []
+        # The monitor's latest round summary, shown until the next one arrives.
+        self.summary = summary
         self.last_publish = 0.0
         self.template = resources.files("agent_runner").joinpath("index.html").read_text(
             encoding="utf-8",
@@ -87,13 +90,18 @@ class RunDashboard:
                 line = "…" + line[-(LOG_LINE_CHARS - 1):]
             self.log_tail.append(line)
 
-    def update(self, step: str, iteration: int, status: str) -> None:
-        phase, agent = TURNS[step]
+    def update(self, step: str, iteration: int, status: str, *, agent: Optional[str] = None) -> None:
+        """Record a turn; ``agent`` names an agent other than the step's own."""
+        phase, step_agent = TURNS[step]
         event = {
             "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "phase": phase, "agent": agent, "round": iteration, "status": status,
+            "phase": phase, "agent": agent or step_agent, "round": iteration, "status": status,
         }
         self.events.append(event)
+        self.write(publish=True)
+
+    def record_summary(self, summary: dict) -> None:
+        self.summary = summary
         self.write(publish=True)
 
     def heartbeat(self) -> None:
@@ -108,6 +116,8 @@ class RunDashboard:
         }
         if self.log_tail is not None:
             data["log_tail"] = list(self.log_tail)
+        if self.summary is not None:
+            data["summary"] = self.summary
         # Keep literal closing script tags from log output out of the embedded JSON.
         snapshot = json.dumps(data).replace("<", r"\u003c")
         try:

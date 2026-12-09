@@ -27,6 +27,12 @@ table { width:100%; border-collapse:collapse; font-size:.95rem }
 th, td { padding:.7rem .65rem .7rem 0; text-align:left; border-bottom:1px solid #dee6e8 }
 th,.muted { color:#465e69 }
 .scroll { overflow-x:auto }
+#summary-text { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.5; margin:.75rem 0 0 }
+.verdict { display:inline-block; vertical-align:middle; margin-left:.6rem; border-radius:2rem; padding:.2rem .7rem;
+  font-size:.85rem; font-weight:600; letter-spacing:0; background:#e3eaec; color:#192e38 }
+.verdict.on { background:#d6f2df; color:#14532d }
+.verdict.drift { background:#ffe5a9; color:#50360c }
+.verdict.off { background:#f9d3cd; color:#7f1d1d }
 #log-tail { background:#f3f6f7; padding:1rem; border-radius:.35rem; white-space:pre-wrap; overflow-wrap:anywhere; max-height:24rem; overflow:auto; margin:0 }
 input, button, select { font:inherit; border-radius:.35rem; padding:.65rem .9rem }
 input, select { border:1px solid #82959c; width:min(100%,25rem); background:white; color:inherit }
@@ -79,6 +85,8 @@ button { background:#173c46; border:1px solid #173c46; color:white; cursor:point
 <div><dt>Round</dt><dd id="round"></dd></div>
 <div><dt>Last update</dt><dd id="updated"></dd></div></dl>
 </section>
+<section id="summary-panel" hidden><h2>Monitor summary<span class="verdict" id="verdict" hidden></span></h2>
+<p class="muted" id="summary-meta"></p><p id="summary-text"></p></section>
 <section id="log-panel" hidden><h2>Recent log output</h2><pre id="log-tail"></pre></section>
 <section><h2>Recent activity</h2>
 <div class="scroll"><table><thead><tr><th>Time</th><th>Phase</th><th>Agent</th><th>Round</th><th>Status</th></tr></thead>
@@ -129,6 +137,7 @@ function render(data) {
   lastSnapshot = data;
   updateStatus();
   el("updated").textContent = new Date(data.updated).toLocaleString();
+  renderSummary(data.summary);
   const log = data.log_tail;
   el("log-panel").hidden = !Array.isArray(log);
   el("log-tail").textContent = Array.isArray(log) ? (log.join("\n") || "Waiting for log output…") : "";
@@ -141,6 +150,20 @@ function render(data) {
   el("events").replaceChildren(...rows);
   el("monitor").hidden = false;
   el("full-dashboard").hidden = !widgetView;
+}
+const verdictClass = {"On target": "on", "Drifting": "drift", "Off target": "off"};
+function renderSummary(summary) {
+  const valid = summary && typeof summary.text === "string";
+  el("summary-panel").hidden = !valid;
+  if (!valid) return;
+  const when = summary.time ? " · " + new Date(summary.time).toLocaleString() : "";
+  el("summary-meta").textContent = "After " + String(summary.phase || "").toLowerCase()
+    + " round " + summary.round + when;
+  el("summary-text").textContent = summary.text;
+  const verdict = typeof summary.verdict === "string" ? summary.verdict : "";
+  el("verdict").hidden = !verdict;
+  el("verdict").textContent = verdict;
+  el("verdict").className = "verdict " + (verdictClass[verdict] || "");
 }
 async function fetchJSON(url) {
   const response = await fetch(url, {cache:"no-store"});
@@ -169,7 +192,8 @@ async function refresh() {
 function runLabel(run) {
   const host = run.location ? " · " + run.location.split(":")[0] : "";
   if (run.error) return run.id.slice(0, 8) + " · unreadable";
-  return (run.project || "Unused") + " · " + (run.status || "no runs yet") + host;
+  const verdict = run.verdict ? " · " + run.verdict.toLowerCase() : "";
+  return (run.project || "Unused") + " · " + (run.status || "no runs yet") + verdict + host;
 }
 function selectRun(id) {
   gist = id;

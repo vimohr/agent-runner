@@ -7,13 +7,26 @@ import sys
 
 role, prompt = sys.argv[1:]
 assert "AGENT_RUN_GIST_TOKEN" not in os.environ
-assert "On every turn, conduct your own thorough literature search" in prompt
 assert "under $TMPDIR, not /tmp" in prompt
 scratch = Path(os.environ["TMPDIR"])
 assert scratch.is_dir() and scratch.parent == Path(".agent-run/tmp").resolve()
 (scratch / "intermediate.dat").write_text("scratch")
 log = Path(".agent-run/turns")
 history = log.read_text().splitlines() if log.exists() else []
+
+if role == "monitor":
+    assert "literature search" not in prompt
+    assert "You are the MONITOR" in prompt
+    assert any(f"Read {name}. It is the brief" in prompt for name in ("task.md", "TASK.md"))
+    assert "VERDICT: ON TARGET, VERDICT: DRIFTING or VERDICT: OFF TARGET" in prompt
+    reports = history.count("monitor")
+    assert ("Your report after" in prompt) == (reports > 0)
+    Path(".agent-run/monitor.md").write_text(f"Summary {reports + 1}: on track.\n\n**VERDICT: ON TARGET**\n")
+    with log.open("a") as stream:
+        stream.write("monitor\n")
+    sys.exit(0)
+
+assert "On every turn, conduct your own thorough literature search" in prompt
 feedback = Path("feedback.md")
 record = Path("research.md")
 pdf = Path("paper.pdf")

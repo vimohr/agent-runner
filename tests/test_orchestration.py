@@ -29,7 +29,8 @@ class ReviewLoopTests(unittest.TestCase):
             config = root / "agent-run.json"
             settings = json.loads(config.read_text())
             settings["journal"] = "Journal of Testing"
-            for role in ("researcher", "supervisor", "reviewer"):
+            self.assertIn("monitor", settings)
+            for role in ("researcher", "supervisor", "reviewer", "monitor"):
                 settings[role] = [sys.executable, str(agent), role]
             config.write_text(json.dumps(settings))
 
@@ -61,6 +62,11 @@ class ReviewLoopTests(unittest.TestCase):
             snapshot = json.loads(request.data)["files"]["status.json"]["content"]
             self.assertEqual(json.loads(snapshot)["project_name"], root.name)
             self.assertEqual(json.loads(snapshot)["events"][-1]["status"], "Accepted")
+            summary = json.loads(snapshot)["summary"]
+            self.assertEqual((summary["phase"], summary["round"]), ("Manuscript", 3))
+            self.assertEqual((summary["verdict"], summary["text"]), ("On target", "Summary 3: on track."))
+            history = (root / ".agent-run/monitor.jsonl").read_text().splitlines()
+            self.assertEqual([json.loads(line)["round"] for line in history], [1, 2, 3])
             log_lines = (root / ".agent-run/agent-run.log").read_text().splitlines()
             self.assertEqual(json.loads(snapshot)["log_tail"], log_lines[-10:])
             self.assertNotIn("test-gist-token", snapshot)
@@ -68,9 +74,10 @@ class ReviewLoopTests(unittest.TestCase):
             self.assertIn('"status": "Accepted"', (root / ".agent-run/dashboard.html").read_text())
             self.assertEqual(list((root / ".agent-run/tmp").iterdir()), [])
             self.assertEqual((root / ".agent-run/turns").read_text().splitlines(), [
-                "investigation researcher", "investigation supervisor",
-                "investigation researcher", "investigation supervisor",
-                "interrupted writer", "paper researcher", "paper supervisor", "paper editor", "paper reviewer",
+                "investigation researcher", "investigation supervisor", "monitor",
+                "investigation researcher", "investigation supervisor", "monitor",
+                "interrupted writer", "paper researcher", "paper supervisor", "monitor",
+                "paper editor", "paper reviewer",
             ])
             tracked = subprocess.check_output(["git", "ls-files"], cwd=root, text=True)
             self.assertEqual(set(tracked.splitlines()), {
@@ -425,6 +432,131 @@ class ResearchBudgetTests(unittest.TestCase):
             path.write_text(json.dumps({"step": "write", "pdf": "paper.pdf", "mode": "research", "reviews": -1}))
             with self.assertRaisesRegex(RuntimeError, "phase counter"):
                 load_checkpoint(path, "research", "research")
+
+
+def embedded_snapshot(dashboard_path):
+    return json.loads(dashboard_path.read_text().split('id="snapshot">', 1)[1].split("</script>", 1)[0])
+
+
+class MonitorTests(unittest.TestCase):
+    def test_monitor_summarizes_each_round_and_its_failures_do_not_stop_the_run(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "TASK.md").write_text("Map the phase diagram.")
+            commands = AgentCommands(researcher=("author",), supervisor=("supervisor",),
+                                     reviewer=("referee",), monitor=("observer", "--fast"))
+            decisions = iter(("CONTINUE", "WRITE", "READY", "ACCEPT"))
+            monitor_replies = iter(("file", "fail", "stdout"))
+            calls, monitor_prompts = [], []
+
+            def fake_run(command, *, label, terminal_label, timeout=None):
+                calls.append(label)
+                if label == "monitor":
+                    self.assertEqual(command[:2], ["observer", "--fast"])
+                    self.assertEqual(timeout, orchestrator.MONITOR_TIMEOUT_SECONDS)
+                    monitor_prompts.append(command[-1])
+                    reply = next(monitor_replies)
+                    if reply == "fail":
+                        raise RuntimeError("monitor failed with exit code 1")
+                    if reply == "file":
+                        (root / ".agent-run/monitor.md").write_text(
+                            "Benchmarks first, as planned.\nVERDICT: DRIFTING\n"
+                        )
+                        return "ignored final message"
+                    return "Paper drafted.\nVERDICT: off target.\n"
+                self.assertIsNone(timeout)
+                if label == "researcher (investigation)":
+                    (root / "research.md").write_text("Findings.")
+                elif label.startswith("researcher"):
+                    (root / "paper.pdf").write_bytes(b"%PDF-1.4\n" + b"x" * 1000)
+                else:
+                    if label == "supervisor (investigation)":
+                        (root / "plan.md").write_text("- [x] Scan\n")
+                    report = "reviewer-feedback.md" if label == "reviewer" else "feedback.md"
+                    (root / report).write_text(f"STATUS: {next(decisions)}\n")
+                return ""
+
+            with patch.object(orchestrator, "run", side_effect=fake_run), \
+                    patch.object(orchestrator, "commit_researcher_changes"), \
+                    patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                orchestrator.main(root, commands)
+
+            self.assertEqual(calls, [
+                "researcher (investigation)", "supervisor (investigation)", "monitor",
+                "researcher (investigation)", "supervisor (investigation)", "monitor",
+                "researcher", "supervisor", "monitor", "researcher (editing)", "reviewer",
+            ])
+            first, second, third = monitor_prompts
+            self.assertNotIn("literature search", first)
+            self.assertIn("Read TASK.md. It is the brief the run must follow.", first)
+            self.assertIn("Write your report to .agent-run/monitor.md", first)
+            self.assertNotIn("Your report after", first)
+            self.assertIn(
+                "Your report after investigation round 1 was:\nBenchmarks first, as planned.\n"
+                "VERDICT: DRIFTING", second,
+            )
+            self.assertIn("Your report after investigation round 1", third)
+            self.assertIn("no monitor summary for this round: monitor failed", stderr.getvalue())
+            history = [
+                json.loads(line)
+                for line in (root / ".agent-run/monitor.jsonl").read_text().splitlines()
+            ]
+            self.assertEqual(
+                [(entry["phase"], entry["round"], entry["verdict"], entry["text"]) for entry in history],
+                [("Investigation", 1, "Drifting", "Benchmarks first, as planned."),
+                 ("Manuscript", 3, "Off target", "Paper drafted.")],
+            )
+            snapshot = embedded_snapshot(root / ".agent-run/dashboard.html")
+            self.assertEqual(snapshot["summary"], history[-1])
+            self.assertEqual(
+                [(event["agent"], event["round"]) for event in snapshot["events"] if event["agent"] == "Monitor"],
+                [("Monitor", 1), ("Monitor", 2), ("Monitor", 3)],
+            )
+
+    def test_no_monitor_configured_runs_no_extra_turn(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(orchestrator, "COMMANDS", AgentCommands(researcher=("a",), supervisor=("s",))), \
+                patch.object(orchestrator, "run") as run:
+            orchestrator.report_round("assess", 1)
+        run.assert_not_called()
+
+    def test_report_text_and_verdict_are_separated(self):
+        parse = orchestrator.parse_monitor_report
+        self.assertEqual(parse("All good.\n\n**VERDICT: ON TARGET**\n"), ("All good.", "On target"))
+        self.assertEqual(parse("Fine.\n`verdict: drifting`"), ("Fine.", "Drifting"))
+        self.assertEqual(parse("No verdict given.\n"), ("No verdict given.", None))
+        self.assertEqual(parse("VERDICT: SOMEWHAT\n"), ("VERDICT: SOMEWHAT", None))
+        text, verdict = parse("x" * 5000 + "\nVERDICT: OFF TARGET")
+        self.assertEqual((len(text), text[-1], verdict), (orchestrator.MONITOR_TEXT_CHARS, "…", "Off target"))
+
+    def test_dashboard_keeps_the_latest_summary_across_restarts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            entries = [{"phase": "Investigation", "round": n, "verdict": "On target", "text": f"Round {n}."}
+                       for n in (4, 5)]
+            (folder / "monitor.jsonl").write_text(
+                "".join(json.dumps(entry) + "\n" for entry in entries) + '{"phase": "Inv'
+            )
+            summary = orchestrator.latest_monitor_summary(folder)
+            self.assertEqual(summary, entries[-1])
+            self.assertIsNone(orchestrator.latest_monitor_summary(folder / "missing"))
+            dashboard = RunDashboard(folder, "research", "abc123", summary=summary)
+            with patch("agent_runner.dashboard.publish_gist") as publish:
+                dashboard.update("investigate", 6, "Running")
+            self.assertEqual(json.loads(publish.call_args.args[1])["summary"], entries[-1])
+            self.assertEqual(embedded_snapshot(dashboard.path)["summary"], entries[-1])
+
+    def test_call_timeout_tightens_the_run_timeout(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(orchestrator, "ROOT", Path(temporary)), \
+                patch.object(orchestrator, "AGENT_TIMEOUT_SECONDS", 3600.0), \
+                patch("sys.stdout", new_callable=io.StringIO), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            with self.assertRaisesRegex(RuntimeError, "monitor exceeded the 0.3s timeout"):
+                orchestrator.run(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    label="monitor", timeout=0.3,
+                )
 
 
 class BackgroundJobTests(unittest.TestCase):

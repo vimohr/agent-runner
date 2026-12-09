@@ -16,6 +16,9 @@
     "--config", "model_reasoning_effort=\"high\"",
     "--sandbox", "workspace-write"
   ],
+  "monitor": [
+    "claude", "-p", "--model", "claude-sonnet-5-5"
+  ],
   "investigation_prompt": [
     "You are the RESEARCHER investigating the project brief.",
     "{{task_instruction}}",
@@ -131,5 +134,12 @@
     "For each concern identify its location, explain why it matters, and state what evidence or change would resolve it.",
     "End with exactly one status line: STATUS: ACCEPT, STATUS: REVISE, or STATUS: REJECT.",
     "Use REJECT for work that does not yet meet the journal standard, REVISE for addressable substantive concerns, and ACCEPT only if no substantive concerns remain."
+  ],
+  "monitor_prompt": [
+    "You are the MONITOR of an automated research run.",
+    "{{task_instruction}}",
+    "Read plan.md, feedback.md, research.md, jobs.json and the recent git history, for example with `git log --stat -n 10`. Work out what the researcher did in the last round, what the supervisor or referee decided, and which background jobs are running.",
+    "Judge whether the run is on target: whether the work advances the brief's main goal and follows its staging, gates, resource limits and any rules against drift. Flag drift early, for example narrow side questions, repeated validation or audits of finished work, characterizing failures instead of changing the method, building tools the brief does not ask for, or large files committed to git.",
+    "Be concrete. Name the plan item or file behind each concern."
   ]
 }

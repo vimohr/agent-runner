@@ -47,6 +47,9 @@ class AgentCommands:
     journal: str = DEFAULT_JOURNAL
     investigation_prompt: Optional[str] = None
     investigation_supervisor_prompt: Optional[str] = None
+    # Optional observer that summarizes each round for the dashboard.
+    monitor: Optional[tuple[str, ...]] = None
+    monitor_prompt: Optional[str] = None
     max_research_rounds: int = DEFAULT_BUDGETS["max_research_rounds"]
     max_revision_rounds: int = DEFAULT_BUDGETS["max_revision_rounds"]
     max_reviews: int = DEFAULT_BUDGETS["max_reviews"]
@@ -162,6 +165,9 @@ def load_agent_commands(folder: Path) -> AgentCommands:
     def prompt(name: str) -> str:
         return _parse_prompt(name, contents.get(name, defaults[name]))
 
+    # Unlike the reviewer, the monitor has no fallback to the packaged command:
+    # older configurations keep running without the extra agent.
+    monitor = contents.get("monitor")
     return AgentCommands(
         researcher=_parse_command("researcher", contents["researcher"]),
         supervisor=_parse_command("supervisor", contents["supervisor"]),
@@ -175,6 +181,11 @@ def load_agent_commands(folder: Path) -> AgentCommands:
             "reviewer", contents.get("reviewer", defaults["reviewer"]),
         ),
         reviewer_prompt=prompt("reviewer_prompt"),
+        monitor=(
+            None if monitor is None or monitor is False
+            else _parse_command("monitor", monitor)
+        ),
+        monitor_prompt=prompt("monitor_prompt"),
         journal=_parse_journal(contents.get("journal")),
         **{
             name: _parse_budget(name, contents.get(name, default))

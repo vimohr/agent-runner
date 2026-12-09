@@ -310,6 +310,29 @@ class ConfigurationTests(unittest.TestCase):
             self.assertIn("target journal", commands.reviewer_prompt)
             self.assertNotIn("commit", commands.researcher_prompt.lower())
 
+    def test_monitor_is_in_the_default_but_optional_for_existing_configurations(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "agent-run.json").write_text(default_config_text())
+            defaults = load_agent_commands(folder)
+            self.assertEqual(defaults.monitor[:2], ("claude", "-p"))
+            self.assertIn("{{task_instruction}}", defaults.monitor_prompt)
+            for monitor, expected in [
+                ({}, None), ({"monitor": None}, None), ({"monitor": False}, None),
+                ({"monitor": "observer --fast"}, ("observer", "--fast")),
+            ]:
+                (folder / "agent-run.json").write_text(json.dumps(
+                    {"researcher": ["author"], "supervisor": ["reviewer"], **monitor},
+                ))
+                commands = load_agent_commands(folder)
+                self.assertEqual(commands.monitor, expected)
+                self.assertEqual(commands.monitor_prompt, defaults.monitor_prompt)
+            (folder / "agent-run.json").write_text(json.dumps(
+                {"researcher": ["author"], "supervisor": ["reviewer"], "monitor": []},
+            ))
+            with self.assertRaisesRegex(ConfigurationError, "'monitor'"):
+                load_agent_commands(folder)
+
     def test_default_configuration_can_be_materialized(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)

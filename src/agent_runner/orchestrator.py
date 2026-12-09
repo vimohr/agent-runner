@@ -2,6 +2,7 @@
 
 from collections import deque
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import os
@@ -23,7 +24,7 @@ from .config import (
     load_agent_commands, prompt_for, reviewer_command_for,
 )
 from .documents import find_existing_pdf, find_task
-from .dashboard import GIST_TOKEN_ENV, RunDashboard
+from .dashboard import GIST_TOKEN_ENV, TURNS, RunDashboard
 
 
 ROOT = Path.cwd()
@@ -39,6 +40,16 @@ JOB_POLL_SECONDS = 60
 COMMIT_ATTEMPTS = 5
 COMMIT_RETRY_SECONDS = 2.0
 PLAN_ITEM =re.compile(r"^\s*[-*] \[([ xX~])\]\s*(.*)$")
+
+# The monitor reports to the human after every turn that ends a round.
+MONITOR_FILENAME = "monitor.md"
+MONITOR_HISTORY_FILENAME = "monitor.jsonl"
+ROUND_END_STEPS = frozenset({"assess", "supervise", "review"})
+MONITOR_TIMEOUT_SECONDS = 20 * 60
+MONITOR_WORDS = 150
+MONITOR_TEXT_CHARS = 2000
+VERDICTS = {"ON TARGET": "On target", "DRIFTING": "Drifting", "OFF TARGET": "Off target"}
+VERDICT_LINE = re.compile(r"VERDICT:\s*(ON TARGET|DRIFTING|OFF TARGET)\.?", re.IGNORECASE)
 
 COMMANDS: Optional[AgentCommands] = None
 AGENT_TIMEOUT_SECONDS: Optional[float] = None
@@ -247,8 +258,12 @@ def run(
     *,
     label: str = "agent",
     terminal_label: Optional[str] = None,
+    timeout: Optional[float] = None,
 ) -> str:
-    """Run an agent with a private scratch directory removed after it exits."""
+    """Run an agent with a private scratch directory removed after it exits.
+
+    ``timeout`` tightens the run-wide agent timeout for this call.
+    """
     scratch_root = ROOT / ".agent-run" / "tmp"
     scratch_root.mkdir(parents=True, exist_ok=True)
     # Agents otherwise fill the shared /tmp, which breaks later agents and mail.
@@ -262,6 +277,7 @@ def run(
         environment.update(TMPDIR=scratch, TMP=scratch, TEMP=scratch)
         return _run_process(
             cmd, cwd, environment, label=label, terminal_label=terminal_label,
+            timeout=timeout,
         )
 
 
@@ -272,8 +288,11 @@ def _run_process(
     *,
     label: str,
     terminal_label: Optional[str],
+    timeout: Optional[float] = None,
 ) -> str:
     """Run an agent, logging all output and optionally streaming it live."""
+    limits = [limit for limit in (AGENT_TIMEOUT_SECONDS, timeout) if limit is not None]
+    time_limit = min(limits) if limits else None
     working_directory = cwd or ROOT
     log_directory = ROOT / ".agent-run"
     log_directory.mkdir(exist_ok=True)
@@ -349,8 +368,8 @@ def _run_process(
             while completed_streams < len(readers):
                 now = time.monotonic()
                 if (
-                    AGENT_TIMEOUT_SECONDS is not None
-                    and now - started >= AGENT_TIMEOUT_SECONDS
+                    time_limit is not None
+                    and now - started >= time_limit
                     and not timed_out
                     and process.poll() is None
                 ):
@@ -419,7 +438,7 @@ def _run_process(
 
     if timed_out:
         raise RuntimeError(
-            f"{label} exceeded the {AGENT_TIMEOUT_SECONDS:g}s timeout. "
+            f"{label} exceeded the {time_limit:g}s timeout. "
             f"See {log_path}."
         )
 
@@ -579,7 +598,10 @@ def validate_reviewer_feedback(output: Optional[str] = None) -> str:
     )
 
 
-def render_prompt(template: str, *, guidance: Sequence[str] = (), **values: object) -> str:
+def render_prompt(
+    template: str, *, guidance: Sequence[str] = (), literature_search: bool = True,
+    **values: object,
+) -> str:
     """Replace the documented, deliberately explicit prompt placeholders.
 
     ``guidance`` holds runner rules that precede the configurable template.
@@ -592,9 +614,8 @@ def render_prompt(template: str, *, guidance: Sequence[str] = (), **values: obje
     )
     for name, value in values.items():
         prompt = prompt.replace(f"{{{{{name}}}}}", str(value))
-    return "\n\n".join([
-        LITERATURE_SEARCH_INSTRUCTION, SCRATCH_INSTRUCTION, *guidance, prompt.strip(),
-    ]) + "\n"
+    preamble = [LITERATURE_SEARCH_INSTRUCTION] if literature_search else []
+    return "\n\n".join([*preamble, SCRATCH_INSTRUCTION, *guidance, prompt.strip()]) + "\n"
 
 
 def journal_instruction(journal: str, *, paper_mode: bool = False) -> str:
@@ -754,6 +775,117 @@ def run_reviewer(iteration: int, *, paper_mode: bool = False) -> str:
         terminal_label=f"reviewer iteration {iteration}",
         result_path=REVIEWER_FEEDBACK,
     )
+
+
+def monitor_instruction(report_path: str, previous: Optional[dict]) -> str:
+    """Runner rules for the monitor; they fix the report format the dashboard parses."""
+    instruction = (
+        "You observe this run for the human who wrote the brief. Do not direct the "
+        "agents, edit project files, start calculations or search the literature. "
+        f"Write your report to {report_path} and give the same text as your final "
+        f"message. Use at most {MONITOR_WORDS} words of plain text: what the last round "
+        "did, what is running now, and whether the work is on target, naming the most "
+        "important concern if there is one. End with exactly one line: VERDICT: ON "
+        "TARGET, VERDICT: DRIFTING or VERDICT: OFF TARGET. These rules take precedence "
+        "over conflicting instructions below."
+    )
+    if previous:
+        verdict = (previous.get("verdict") or "none").upper()
+        instruction += (
+            f"\nYour report after {str(previous.get('phase', '')).lower()} round "
+            f"{previous.get('round')} was:\n{previous.get('text', '')}\nVERDICT: {verdict}\n"
+            "Say what has changed since then."
+        )
+    return instruction
+
+
+def parse_monitor_report(report: str) -> tuple[str, Optional[str]]:
+    """Split a monitor report into its text and its verdict, if it gave one."""
+    lines = report.strip().splitlines()
+    verdict = None
+    for index in range(len(lines) - 1, -1, -1):
+        # Tolerate Markdown emphasis around the verdict line.
+        match = VERDICT_LINE.fullmatch(lines[index].strip().strip("*_` ").strip())
+        if match:
+            verdict = VERDICTS[match.group(1).upper()]
+            del lines[index]
+            break
+    text = "\n".join(lines).strip()
+    if len(text) > MONITOR_TEXT_CHARS:
+        text = text[:MONITOR_TEXT_CHARS - 1].rstrip() + "…"
+    return text, verdict
+
+
+def latest_monitor_summary(directory: Path) -> Optional[dict]:
+    """The last summary in ``directory``'s monitor history, if any."""
+    path = directory / MONITOR_HISTORY_FILENAME
+    if not path.is_file():
+        return None
+    for line in reversed(path.read_text(encoding="utf-8").splitlines()):
+        try:
+            summary = json.loads(line)
+        except json.JSONDecodeError:
+            # A line cut short when the runner was killed mid-write.
+            continue
+        if isinstance(summary, dict) and isinstance(summary.get("text"), str):
+            return summary
+    return None
+
+
+def run_monitor(step: str, iteration: int) -> dict:
+    """Have the monitor summarize the round that ``step`` ended and record it."""
+    if COMMANDS is None or COMMANDS.monitor is None:
+        raise RuntimeError("No monitor command is configured")
+    directory = ROOT / ".agent-run"
+    report_path = directory / MONITOR_FILENAME
+    report_path.unlink(missing_ok=True)
+    task = find_task(ROOT)
+    task_instruction = f"Read {task.name}. It is the brief the run must follow." if task else ""
+    template = prompt_for(COMMANDS, "monitor_prompt")
+    if task_instruction and "{{task_instruction}}" not in template:
+        template = task_instruction + "\n" + template
+    prompt = render_prompt(
+        template,
+        guidance=[monitor_instruction(
+            report_path.relative_to(ROOT).as_posix(), latest_monitor_summary(directory),
+        )],
+        literature_search=False,
+        pdf_path=pdf_project_path(),
+        task_instruction=task_instruction,
+    )
+    output = run(
+        [*COMMANDS.monitor, prompt], label="monitor",
+        terminal_label=f"monitor round {iteration}", timeout=MONITOR_TIMEOUT_SECONDS,
+    )
+    # Agents that cannot write files still return the report as their final message.
+    report = report_path.read_text(encoding="utf-8") if report_path.is_file() else output
+    text, verdict = parse_monitor_report(report)
+    if not text:
+        raise RuntimeError("the monitor returned an empty report")
+    summary = {
+        "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "phase": TURNS[step][0], "round": iteration, "verdict": verdict, "text": text,
+    }
+    with (directory / MONITOR_HISTORY_FILENAME).open("a", encoding="utf-8") as history:
+        history.write(json.dumps(summary) + "\n")
+    return summary
+
+
+def report_round(step: str, iteration: int) -> None:
+    """Publish the monitor's summary of a finished round, if a monitor is configured."""
+    if COMMANDS is None or COMMANDS.monitor is None:
+        return
+    if DASHBOARD is not None:
+        DASHBOARD.update(step, iteration, "Running", agent="Monitor")
+    try:
+        summary = run_monitor(step, iteration)
+    except (RuntimeError, OSError) as error:
+        # The summary only informs the human, so its failure must not end the run.
+        print(f"agent-run: no monitor summary for this round: {error}", file=sys.stderr)
+        return
+    print(f"Monitor: {summary['verdict'] or 'no verdict'}")
+    if DASHBOARD is not None:
+        DASHBOARD.record_summary(summary)
 
 
 def validate_research() -> None:
@@ -1003,6 +1135,7 @@ def main(
         dashboard = RunDashboard(
             checkpoint.parent, mode, status_gist,
             status_log_tail=status_log_tail, heartbeat_seconds=heartbeat_seconds,
+            summary=latest_monitor_summary(checkpoint.parent),
         )
         print(f"{mode.capitalize()} mode. Dashboard: {dashboard.path}")
         DASHBOARD = dashboard
@@ -1018,11 +1151,15 @@ def main(
                     dashboard.update(step, iteration, "Accepted")
                     print("\nReviewer accepted the paper.")
                     return
+                finished_step, finished_round = step, iteration
                 if next_step in ("investigate", "write"):
                     iteration += 1
                 step = next_step
                 save_checkpoint(checkpoint, step, PAPER.relative_to(ROOT), mode, iteration,
                                 asdict(progress))
+                # After the checkpoint, so an interrupted summary never repeats a turn.
+                if finished_step in ROUND_END_STEPS:
+                    report_round(finished_step, finished_round)
         except (Exception, KeyboardInterrupt) as error:
             status = "Interrupted" if isinstance(error, KeyboardInterrupt) else "Stopped"
             dashboard.update(step, iteration, status)

@@ -13,6 +13,7 @@ SLOTS = {
     "aaa111": ("agent-run status: 99problems:/scratch/vimohr/hh", {
         "project_name": "hh", "updated": "2026-11-29T16:00:00+00:00",
         "events": [{"status": "Running", "phase": "Manuscript", "agent": "Supervisor", "round": 3}],
+        "summary": {"phase": "Manuscript", "round": 2, "verdict": "Drifting", "text": "Audits again."},
     }),
     "bbb222": ("", {}),
 }
@@ -51,8 +52,8 @@ class DashboardServerTests(unittest.TestCase):
         _, body = self.get("/api/runs")
         self.assertEqual(json.loads(body), [
             {"id": "aaa111", "project": "hh", "location": "99problems:/scratch/vimohr/hh",
-             "status": "Running", "updated": "2026-11-29T16:00:00+00:00"},
-            {"id": "bbb222", "project": "", "location": "", "status": "", "updated": ""},
+             "status": "Running", "updated": "2026-11-29T16:00:00+00:00", "verdict": "Drifting"},
+            {"id": "bbb222", "project": "", "location": "", "status": "", "updated": "", "verdict": ""},
             {"id": "ccc333", "error": "gh api failed: Not Found"},
         ])
 

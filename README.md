@@ -385,7 +385,7 @@ The complete generated file contains the standard prompts. The following
 placeholders are replaced just before each agent starts:
 
 - All prompts: `{{pdf_path}}`
-- Researcher and supervisor in both phases: `{{task_instruction}}`
+- Researcher and supervisor in both phases, and the monitor: `{{task_instruction}}`
 - Researcher only: `{{feedback_instruction}}`
 - Supervisor only: `{{reviewer_feedback_instruction}}`
 
@@ -408,7 +408,9 @@ Move any other instructions on those lines to separate lines in your
 The reviewer command and all prompt fields are optional for compatibility with
 existing configurations. When omitted, the standard reviewer command or prompt
 is used. Add a `reviewer` command in `agent-run.json` to select a different
-agent or model for the independent review.
+agent or model for the independent review. The optional `monitor` command and
+`monitor_prompt` configure the agent that summarizes each round for the
+dashboard (see [Round summaries](#round-summaries)).
 
 Before independent review, the runner removes both previous feedback files.
 The default referee prompt also forbids consulting prior reviews and agent
@@ -456,6 +458,40 @@ goes ten minutes without an update, the dashboard shows **Updates overdue**.
 For heartbeat intervals longer than five minutes, it waits for twice the
 configured interval. A fresh update restores the reported status.
 
+### Round summaries
+
+A monitor agent can check after every round whether the run is still on
+target. It runs after each supervisor and referee turn, reads the brief,
+`plan.md`, `feedback.md`, `research.md`, `jobs.json`, and the recent Git history,
+and writes at most 150 words on what the last round did, what is running now,
+and whether the work follows the brief. Its report ends with a verdict:
+**On target**, **Drifting**, or **Off target**. The dashboard shows the latest
+summary and verdict, and the pool dashboard adds the verdict to each run in its
+list. Each report also shows the monitor its previous report, so it can say
+what changed.
+
+The monitor is configured in `agent-run.json` like the other agents:
+
+```json
+"monitor": ["claude", "-p", "--model", "claude-sonnet-5-5"]
+```
+
+New configurations include this entry. Existing ones run without a monitor
+until you add it; the runner picks it up from the next turn. Remove the entry
+or set it to `null` to turn the monitor off. An optional `monitor_prompt`
+replaces the standard instructions on what to check; the runner keeps the
+report format and the 150-word limit. The monitor does not search the
+literature, is told not to edit project files, and is stopped after 20
+minutes. If it fails, the runner prints a warning and continues the run.
+
+The report is written to `.agent-run/monitor.md`. An agent without write
+access, for example one in a read-only sandbox, can give it as its final
+message instead. Every summary is
+appended to `.agent-run/monitor.jsonl`, which the dashboard reads again after a
+restart. Neither file is committed, and the research agents are not pointed
+to them. With a status Gist, each summary is published with the feed, so
+anyone with the Gist link can read it.
+
 ### Monitor a remote run on GitHub Pages
 
 1. Copy `src/agent_runner/index.html` to the publishing folder of your chosen
@@ -501,8 +537,8 @@ agent-run . --status-gist GIST_ID --status-log-tail
 The flag adds the excerpt to each dashboard update and clips long lines to
 their last 999 characters with a leading ellipsis. Anyone with the Gist link
 can read the published lines, including command details and agent output, in
-the Gist and its revision history. The default feed contains only progress
-metadata. If the runner or host is killed, the page keeps the last published
+the Gist and its revision history. Otherwise the feed contains only progress
+metadata and any [round summaries](#round-summaries). If the runner or host is killed, the page keeps the last published
 excerpt. Check the local log for any later lines. If publishing fails, the
 runner prints a warning and continues updating the local dashboard.
 

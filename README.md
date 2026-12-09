@@ -484,9 +484,9 @@ report format and the 150-word limit. The monitor does not search the
 literature, is told not to edit project files, and is stopped after 20
 minutes. If it fails, the runner prints a warning and continues the run.
 
-The report is written to `.agent-run/monitor.md`. An agent without write
-access, for example one in a read-only sandbox, can give it as its final
-message instead. Every summary is
+The monitor gives its report as its final message. An agent that can write
+files also saves it to `.agent-run/monitor.md`, which the runner then reads
+instead, so a monitor in a read-only sandbox works as well. Every summary is
 appended to `.agent-run/monitor.jsonl`, which the dashboard reads again after a
 restart. Neither file is committed, and the research agents are not pointed
 to them. With a status Gist, each summary is published with the feed, so

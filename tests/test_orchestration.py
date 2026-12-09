@@ -489,7 +489,9 @@ class MonitorTests(unittest.TestCase):
             first, second, third = monitor_prompts
             self.assertNotIn("literature search", first)
             self.assertIn("Read TASK.md. It is the brief the run must follow.", first)
-            self.assertIn("Write your report to .agent-run/monitor.md", first)
+            self.assertIn("Give your report as your final message", first)
+            self.assertIn("also save the same report to .agent-run/monitor.md. "
+                          "Do not mention whether you could save it.", first)
             self.assertNotIn("Your report after", first)
             self.assertIn(
                 "Your report after investigation round 1 was:\nBenchmarks first, as planned.\n"

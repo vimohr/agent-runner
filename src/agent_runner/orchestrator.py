@@ -782,12 +782,13 @@ def monitor_instruction(report_path: str, previous: Optional[dict]) -> str:
     instruction = (
         "You observe this run for the human who wrote the brief. Do not direct the "
         "agents, edit project files, start calculations or search the literature. "
-        f"Write your report to {report_path} and give the same text as your final "
-        f"message. Use at most {MONITOR_WORDS} words of plain text: what the last round "
-        "did, what is running now, and whether the work is on target, naming the most "
-        "important concern if there is one. End with exactly one line: VERDICT: ON "
-        "TARGET, VERDICT: DRIFTING or VERDICT: OFF TARGET. These rules take precedence "
-        "over conflicting instructions below."
+        f"Give your report as your final message, in at most {MONITOR_WORDS} words of "
+        "plain text: what the last round did, what is running now, and whether the work "
+        "is on target, naming the most important concern if there is one. End with "
+        "exactly one line: VERDICT: ON TARGET, VERDICT: DRIFTING or VERDICT: OFF TARGET. "
+        f"If you can write files, also save the same report to {report_path}. Do not "
+        "mention whether you could save it. These rules take precedence over "
+        "conflicting instructions below."
     )
     if previous:
         verdict = (previous.get("verdict") or "none").upper()
@@ -857,7 +858,7 @@ def run_monitor(step: str, iteration: int) -> dict:
         [*COMMANDS.monitor, prompt], label="monitor",
         terminal_label=f"monitor round {iteration}", timeout=MONITOR_TIMEOUT_SECONDS,
     )
-    # Agents that cannot write files still return the report as their final message.
+    # The saved report avoids any transcript an agent prints with its final message.
     report = report_path.read_text(encoding="utf-8") if report_path.is_file() else output
     text, verdict = parse_monitor_report(report)
     if not text:

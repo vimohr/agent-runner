@@ -554,9 +554,10 @@ def recover_status(path: Path, lines: list[str], output: Optional[str], statuses
     """Make the report end with the decision the agent's final message ends with.
 
     Agents occasionally rewrite their report and put the STATUS line only in
-    their reply, or add text such as a source list after it. The report is
-    repaired only when the reply ends with a valid decision and the report
-    holds no different one.
+    their reply, add text to the STATUS line, or add text such as a source
+    list after it. The report is repaired only when the reply ends with a
+    valid decision and the report holds no different one; text that shared
+    the STATUS line stays where it was.
     """
     if not isinstance(output, str) or re.fullmatch(r"STATUS: [A-Z]+", lines[-1].strip()):
         return lines
@@ -565,13 +566,23 @@ def recover_status(path: Path, lines: list[str], output: Optional[str], statuses
     if match is None or match.group(1) not in statuses:
         return lines
     decision = replies[-1]
-    status_lines = [line for line in lines if line.strip().startswith("STATUS:")]
-    if any(line.strip() != decision for line in status_lines):
+    status_lines = [
+        (index, re.match(r"STATUS:\s*([A-Z]+)\b[\s.:;,-]*(.*)", line.strip()))
+        for index, line in enumerate(lines) if line.strip().startswith("STATUS:")
+    ]
+    if any(found is None or found.group(1) != match.group(1) for _, found in status_lines):
         return lines
     if status_lines:
-        lines = [line for line in lines if not line.strip().startswith("STATUS:")]
+        remainders = {index: found.group(2) for index, found in status_lines}
+        kept = []
+        for index, line in enumerate(lines):
+            if index not in remainders:
+                kept.append(line)
+            elif remainders[index]:
+                kept.append(remainders[index])
+        lines = kept
         path.write_text("\n".join(lines).rstrip() + f"\n\n{decision}\n", encoding="utf-8")
-        problem = f"had text after its {decision} line; moved the line to the end"
+        problem = f"did not end with its {decision} line; moved the decision to the end"
     else:
         with path.open("a", encoding="utf-8") as handle:
             handle.write(f"\n\n{decision}\n")

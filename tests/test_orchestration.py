@@ -313,7 +313,25 @@ class ReviewLoopTests(unittest.TestCase):
                 path.read_text(),
                 "# Assessment\nNext is B4.\n\n\nSources:\n- arXiv:2306.15630\n\nSTATUS: CONTINUE\n",
             )
-            self.assertIn("moved the line to the end", stderr.getvalue())
+            self.assertIn("moved the decision to the end", stderr.getvalue())
+
+    def test_text_on_the_status_line_stays_and_the_decision_moves_to_the_end(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "feedback.md"
+            path.write_text(
+                "Budget: 22 of 48 h.\n\nSTATUS: CONTINUE. Next plan item: \"B4\".\n\n"
+                "Sources:\n- arXiv:2501.16137\n"
+            )
+            with patch("sys.stderr", new_callable=io.StringIO):
+                decision = orchestrator.validate_decision(
+                    path, "Supervisor", {"CONTINUE", "WRITE"}, "Next is B4.\n\nSTATUS: CONTINUE\n",
+                )
+            self.assertEqual(decision, "CONTINUE")
+            self.assertEqual(
+                path.read_text(),
+                "Budget: 22 of 48 h.\n\nNext plan item: \"B4\".\n\nSources:\n- arXiv:2501.16137\n"
+                "\nSTATUS: CONTINUE\n",
+            )
 
     def test_status_is_not_recovered_when_invalid_or_already_present(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -323,7 +341,8 @@ class ReviewLoopTests(unittest.TestCase):
                 ("Report\n", "STATUS: READY\n"),
                 ("Report\n", "STATUS: CONTINUE\nmore text\n"),
                 ("STATUS: WRITE\nMore\n", "STATUS: CONTINUE\n"),
-                ("STATUS: CONTINUE\nSTATUS: CONTINUE B4\nMore\n", "STATUS: CONTINUE\n"),
+                ("STATUS: CONTINUE\nSTATUS: WRITE B4\nMore\n", "STATUS: CONTINUE\n"),
+                ("STATUS: CONTINUED to B4\nMore\n", "STATUS: CONTINUE\n"),
                 ("STATUS: CONTINUE\nMore\n", None),
             ]:
                 path.write_text(text)

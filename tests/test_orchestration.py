@@ -300,6 +300,21 @@ class ReviewLoopTests(unittest.TestCase):
             self.assertTrue(path.read_text().endswith("Next is A3.\n\n\nSTATUS: CONTINUE\n"))
             self.assertIn("final message", stderr.getvalue())
 
+    def test_status_followed_by_text_is_moved_to_the_end_when_the_reply_agrees(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "feedback.md"
+            path.write_text("# Assessment\nNext is B4.\n\nSTATUS: CONTINUE\n\nSources:\n- arXiv:2306.15630\n")
+            with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                decision = orchestrator.validate_decision(
+                    path, "Supervisor", {"CONTINUE", "WRITE"}, "Sources: ...\n\nSTATUS: CONTINUE\n",
+                )
+            self.assertEqual(decision, "CONTINUE")
+            self.assertEqual(
+                path.read_text(),
+                "# Assessment\nNext is B4.\n\n\nSources:\n- arXiv:2306.15630\n\nSTATUS: CONTINUE\n",
+            )
+            self.assertIn("moved the line to the end", stderr.getvalue())
+
     def test_status_is_not_recovered_when_invalid_or_already_present(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "feedback.md"
@@ -308,6 +323,8 @@ class ReviewLoopTests(unittest.TestCase):
                 ("Report\n", "STATUS: READY\n"),
                 ("Report\n", "STATUS: CONTINUE\nmore text\n"),
                 ("STATUS: WRITE\nMore\n", "STATUS: CONTINUE\n"),
+                ("STATUS: CONTINUE\nSTATUS: CONTINUE B4\nMore\n", "STATUS: CONTINUE\n"),
+                ("STATUS: CONTINUE\nMore\n", None),
             ]:
                 path.write_text(text)
                 with self.assertRaisesRegex(RuntimeError, "must end"):

@@ -551,24 +551,33 @@ def _commit_researcher_changes_once(investigating: bool) -> None:
 
 
 def recover_status(path: Path, lines: list[str], output: Optional[str], statuses: set[str]) -> list[str]:
-    """Append a decision the agent gave only in its final message.
+    """Make the report end with the decision the agent's final message ends with.
 
     Agents occasionally rewrite their report and put the STATUS line only in
-    their reply. This applies only when the file has no STATUS line at all.
+    their reply, or add text such as a source list after it. The report is
+    repaired only when the reply ends with a valid decision and the report
+    holds no different one.
     """
-    if not isinstance(output, str) or any(line.strip().startswith("STATUS:") for line in lines):
+    if not isinstance(output, str) or re.fullmatch(r"STATUS: [A-Z]+", lines[-1].strip()):
         return lines
     replies = [line.strip() for line in output.splitlines() if line.strip()]
     match = re.fullmatch(r"STATUS: ([A-Z]+)", replies[-1]) if replies else None
     if match is None or match.group(1) not in statuses:
         return lines
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(f"\n\n{replies[-1]}\n")
-    print(
-        f"agent-run: {path.name} had no STATUS line; using {replies[-1]} "
-        "from the agent's final message.", file=sys.stderr,
-    )
-    return [*lines, replies[-1]]
+    decision = replies[-1]
+    status_lines = [line for line in lines if line.strip().startswith("STATUS:")]
+    if any(line.strip() != decision for line in status_lines):
+        return lines
+    if status_lines:
+        lines = [line for line in lines if not line.strip().startswith("STATUS:")]
+        path.write_text("\n".join(lines).rstrip() + f"\n\n{decision}\n", encoding="utf-8")
+        problem = f"had text after its {decision} line; moved the line to the end"
+    else:
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(f"\n\n{decision}\n")
+        problem = f"had no STATUS line; using {decision} from the agent's final message"
+    print(f"agent-run: {path.name} {problem}.", file=sys.stderr)
+    return [*lines, decision]
 
 
 def validate_decision(

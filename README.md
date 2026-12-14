@@ -410,7 +410,9 @@ existing configurations. When omitted, the standard reviewer command or prompt
 is used. Add a `reviewer` command in `agent-run.json` to select a different
 agent or model for the independent review. The optional `monitor` command and
 `monitor_prompt` configure the agent that summarizes each round for the
-dashboard (see [Round summaries](#round-summaries)).
+dashboard (see [Round summaries](#round-summaries)). The optional
+`stop_session` command starts an interactive session when a run stops (see
+[Talk to a stopped run](#talk-to-a-stopped-run)).
 
 Before independent review, the runner removes both previous feedback files.
 The default referee prompt also forbids consulting prior reviews and agent
@@ -541,6 +543,36 @@ the Gist and its revision history. Otherwise the feed contains only progress
 metadata and any [round summaries](#round-summaries). If the runner or host is killed, the page keeps the last published
 excerpt. Check the local log for any later lines. If publishing fails, the
 runner prints a warning and continues updating the local dashboard.
+
+## Talk to a stopped run
+
+When a run stops with an error, the runner can hand its terminal to an
+interactive Claude Code session with
+[Remote Control](https://code.claude.com/docs/en/remote-control) enabled. You
+can then open the session at [claude.ai/code](https://claude.ai/code) or in
+the Claude app and ask what went wrong. The session is configured in
+`agent-run.json`:
+
+```json
+"stop_session": ["claude", "--model", "claude-opus-5-5"]
+```
+
+New configurations include this entry. Existing ones start no session until
+you add it; remove the entry or set it to `null` to turn it off. The runner
+appends `--remote-control "agent-run: FOLDER stopped"` and a first prompt that
+contains the error. Before you connect, the session reads the brief, the
+checkpoint, the log, the plan, the feedback files and the Git history,
+and summarizes why the run stopped and how it could continue. It is told not
+to change files, start calculations or resume the run unless you ask. If you
+ask it to resume, it starts the runner again in a new window of the same
+`screen` session, so the run outlives the conversation.
+
+The session needs a terminal, which a run started with `agent-run --ssh` has,
+and a Claude Code login with access to Remote Control on the host. A run
+interrupted with Ctrl-C or a signal exits without a session. The runner
+releases the project lock first, so `agent-run --ssh` can resume the run while
+the session is open. Exit the session to end the runner. With `--email`, the
+failure email names the session.
 
 ## Email notifications
 

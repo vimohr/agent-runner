@@ -310,28 +310,31 @@ class ConfigurationTests(unittest.TestCase):
             self.assertIn("target journal", commands.reviewer_prompt)
             self.assertNotIn("commit", commands.researcher_prompt.lower())
 
-    def test_monitor_is_in_the_default_but_optional_for_existing_configurations(self):
+    def test_monitor_and_stop_session_are_in_the_default_but_optional(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
             (folder / "agent-run.json").write_text(default_config_text())
             defaults = load_agent_commands(folder)
             self.assertEqual(defaults.monitor[:2], ("claude", "-p"))
+            self.assertEqual(defaults.stop_session[0], "claude")
             self.assertIn("{{task_instruction}}", defaults.monitor_prompt)
-            for monitor, expected in [
-                ({}, None), ({"monitor": None}, None), ({"monitor": False}, None),
-                ({"monitor": "observer --fast"}, ("observer", "--fast")),
-            ]:
+
+            def load(**settings):
                 (folder / "agent-run.json").write_text(json.dumps(
-                    {"researcher": ["author"], "supervisor": ["reviewer"], **monitor},
+                    {"researcher": ["author"], "supervisor": ["reviewer"], **settings},
                 ))
-                commands = load_agent_commands(folder)
-                self.assertEqual(commands.monitor, expected)
-                self.assertEqual(commands.monitor_prompt, defaults.monitor_prompt)
-            (folder / "agent-run.json").write_text(json.dumps(
-                {"researcher": ["author"], "supervisor": ["reviewer"], "monitor": []},
-            ))
-            with self.assertRaisesRegex(ConfigurationError, "'monitor'"):
-                load_agent_commands(folder)
+                return load_agent_commands(folder)
+
+            self.assertIsNone(load().monitor)
+            self.assertIsNone(load().stop_session)
+            self.assertEqual(load().monitor_prompt, defaults.monitor_prompt)
+            for name in ("monitor", "stop_session"):
+                for value, expected in [
+                    (None, None), (False, None), ("observer --fast", ("observer", "--fast")),
+                ]:
+                    self.assertEqual(getattr(load(**{name: value}), name), expected)
+                with self.assertRaisesRegex(ConfigurationError, f"'{name}'"):
+                    load(**{name: []})
 
     def test_default_configuration_can_be_materialized(self):
         with tempfile.TemporaryDirectory() as temporary:

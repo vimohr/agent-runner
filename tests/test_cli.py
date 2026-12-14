@@ -99,7 +99,7 @@ class AgentRunTests(unittest.TestCase):
                 )
                 complete.assert_not_called()
                 failed.assert_called_once_with(
-                    "reader@example.com", folder.resolve(), "failed", "research",
+                    "reader@example.com", folder.resolve(), "failed", "research", note="",
                 )
 
     def test_interruption_sends_failure_email(self):
@@ -116,8 +116,83 @@ class AgentRunTests(unittest.TestCase):
                     cli.main([str(folder), "--email=reader@example.com"]), 130,
                 )
             failed.assert_called_once_with(
-                "reader@example.com", folder.resolve(), "interrupted by user", "research",
+                "reader@example.com", folder.resolve(), "interrupted by user", "research", note="",
             )
+
+    def run_failing(self, folder, error, *, interactive=True, stop_session=("claude", "--model", "m")):
+        settings = json.loads((folder / "agent-run.json").read_text())
+        if stop_session is not None:
+            settings["stop_session"] = list(stop_session)
+        (folder / "agent-run.json").write_text(json.dumps(settings))
+        stderr = io.StringIO()
+        with patch.object(cli, "switch_to_agent_branch"), \
+                patch.object(cli.orchestrator, "main", side_effect=error), \
+                patch.object(cli, "check_email_delivery"), \
+                patch.object(cli, "send_failure_email") as failed, \
+                patch.object(cli.editing, "interactive", return_value=interactive), \
+                patch.object(cli.subprocess, "Popen") as popen, \
+                patch.dict(cli.os.environ, {"STY": "123.proj"}), \
+                patch("sys.stdout", io.StringIO()), patch("sys.stderr", stderr):
+            popen.return_value.wait.return_value = 0
+            code = cli.main([str(folder), "--email=reader@example.com"])
+        return code, popen, failed, stderr.getvalue()
+
+    def test_stopped_run_hands_the_terminal_to_a_remote_control_session(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "TASK.md").write_text("Write a paper")
+            self.write_config(folder)
+            code, popen, failed, stderr = self.run_failing(folder, RuntimeError("referee did not accept"))
+            self.assertEqual(code, 1)
+            command = popen.call_args.args[0]
+            name = f"agent-run: {folder.name} stopped"
+            self.assertEqual(command[:5], ["claude", "--model", "m", "--remote-control", name])
+            self.assertEqual(popen.call_args.kwargs["cwd"], folder.resolve())
+            prompt = command[5]
+            self.assertIn("referee did not accept", prompt)
+            self.assertIn("Do not change files", prompt)
+            self.assertIn("screen -S 123.proj -X screen -t agent-run bash -lc", prompt)
+            self.assertIn(f"agent-run {folder} --email=reader@example.com", prompt)
+            self.assertIn(name, failed.call_args.kwargs["note"])
+            self.assertIn("referee did not accept", stderr)
+
+    def test_no_stop_session_after_interrupt_without_terminal_or_setting(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "TASK.md").write_text("Write a paper")
+            self.write_config(folder)
+            for error, interactive, stop_session, code in [
+                (KeyboardInterrupt, True, ("claude",), 130),
+                (RuntimeError("failed"), False, ("claude",), 1),
+                (RuntimeError("failed"), True, None, 1),
+            ]:
+                self.write_config(folder)
+                with self.subTest(error=error, interactive=interactive, stop_session=stop_session):
+                    result, popen, failed, stderr = self.run_failing(
+                        folder, error, interactive=interactive, stop_session=stop_session,
+                    )
+                    self.assertEqual(result, code)
+                    popen.assert_not_called()
+                    self.assertEqual(failed.call_args.kwargs["note"], "")
+                    if not interactive:
+                        self.assertIn("no terminal for the stop session", stderr)
+
+    def test_stop_session_ignores_ctrl_c_and_reports_a_failed_start(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            seen = []
+            with patch.object(cli.subprocess, "Popen") as popen, \
+                    patch("sys.stdout", io.StringIO()):
+                popen.return_value.wait.side_effect = lambda: seen.append(
+                    cli.signal.getsignal(cli.signal.SIGINT)) or 0
+                cli.start_stop_session(("claude",), folder, "boom", ["."])
+            self.assertEqual(seen, [cli.signal.SIG_IGN])
+            self.assertNotEqual(cli.signal.getsignal(cli.signal.SIGINT), cli.signal.SIG_IGN)
+            with patch.object(cli.subprocess, "Popen", side_effect=FileNotFoundError("claude")), \
+                    patch("sys.stdout", io.StringIO()), \
+                    patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                cli.start_stop_session(("claude",), folder, "boom", ["."])
+            self.assertIn("could not start the stop session", stderr.getvalue())
 
     def test_failure_email_error_does_not_hide_runner_error(self):
         with tempfile.TemporaryDirectory() as temporary:

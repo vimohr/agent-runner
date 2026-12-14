@@ -7,7 +7,9 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
+import signal
 import smtplib
 import socket
 import ssl
@@ -19,6 +21,7 @@ from typing import Optional, Sequence
 from . import briefcheck, editing, orchestrator, project, remote, server, service
 from .install import version_string
 from .config import (
+    AgentCommands,
     ConfigurationError,
     ensure_agent_config,
     load_agent_commands,
@@ -171,7 +174,9 @@ def send_completion_email(recipient: str, folder: Path, mode: str = "paper") -> 
         )
 
 
-def send_failure_email(recipient: str, folder: Path, reason: str, mode: str = "paper") -> None:
+def send_failure_email(
+    recipient: str, folder: Path, reason: str, mode: str = "paper", *, note: str = "",
+) -> None:
     send_notification_email(
         recipient,
         subject=f"agent-run {mode} stopped: {folder.name}",
@@ -182,8 +187,85 @@ def send_failure_email(recipient: str, folder: Path, reason: str, mode: str = "p
             f"PDF: {orchestrator.select_pdf(folder)}\n"
             f"Log: {folder / '.agent-run' / 'agent-run.log'}\n"
             f"Dashboard: {folder / '.agent-run' / 'dashboard.html'}\n"
+            + (f"\n{note}\n" if note else "")
         ),
     )
+
+
+def stop_session_name(folder: Path) -> str:
+    return f"agent-run: {folder.name} stopped"
+
+
+def resume_command(argv: Sequence[str]) -> str:
+    """A shell command that resumes this run detached, so it outlives the stop session."""
+    arguments = [argument for argument in argv if argument not in ("--checkprompt", "--attach")]
+    command = f"cd {shlex.quote(os.getcwd())} && agent-run {shlex.join(arguments)}"
+    screen = os.environ.get("STY")
+    if screen:
+        return (
+            f"screen -S {shlex.quote(screen)} -X screen -t agent-run "
+            f"bash -lc {shlex.quote(command + '; exec bash')}"
+        )
+    return f"nohup bash -lc {shlex.quote(command)} > .agent-run/resumed.out 2>&1 &"
+
+
+def stop_session_prompt(folder: Path, reason: str, resume: str) -> str:
+    return (
+        f"The agent-run workflow in {folder} has stopped. The runner reported:\n\n"
+        f"{reason}\n\n"
+        "The person who runs it will talk to you through Claude Code Remote Control. "
+        "Before they ask, find out why the run stopped and what the agents were doing. "
+        "Read TASK.md, .agent-run/workflow.json (the checkpoint), the end of "
+        ".agent-run/agent-run.log, plan.md, feedback.md, reviewer-feedback.md, research.md, "
+        "jobs.json, .agent-run/monitor.jsonl and the recent git log, as far as they exist. "
+        "Then summarize in a few sentences what happened, the state of the work and the "
+        "options for continuing, and answer their questions. Do not change files, start "
+        "calculations or resume the run unless they ask. To resume the run so that it "
+        f"outlives this session, run:\n{resume}\n"
+    )
+
+
+def start_stop_session(
+    command: Sequence[str], folder: Path, reason: str, argv: Sequence[str],
+) -> None:
+    """Hand the terminal to an interactive Claude Code session the person can reach remotely."""
+    name = stop_session_name(folder)
+    print(
+        f"Starting the Claude Code Remote Control session {name!r}. Open it at "
+        "https://claude.ai/code or in the Claude app; exit it to end the runner.",
+        flush=True,
+    )
+    prompt = stop_session_prompt(folder, reason, resume_command(argv))
+    try:
+        process = subprocess.Popen([*command, "--remote-control", name, prompt], cwd=folder)
+    except OSError as error:
+        print(f"agent-run: could not start the stop session: {error}", file=sys.stderr)
+        return
+    # Ctrl-C belongs to the interactive session, not to the runner waiting for it.
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        returncode = process.wait()
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    if returncode != 0:
+        print(f"agent-run: the stop session exited with code {returncode}.", file=sys.stderr)
+
+
+def stop_session_command(folder: Path, commands: AgentCommands) -> Optional[tuple[str, ...]]:
+    """The configured stop session, read again because the settings may have changed."""
+    try:
+        commands = load_agent_commands(folder)
+    except ConfigurationError as error:
+        print(f"agent-run: using the settings the run started with: {error}", file=sys.stderr)
+    if commands.stop_session is None:
+        return None
+    if not editing.interactive():
+        print(
+            "agent-run: no terminal for the stop session; start one in the project with "
+            "`claude --remote-control`.", file=sys.stderr,
+        )
+        return None
+    return commands.stop_session
 
 
 def send_notification_email(
@@ -675,19 +757,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 status_log_tail=args.status_log_tail,
             )
         except (Exception, KeyboardInterrupt) as error:
+            interrupted = isinstance(error, KeyboardInterrupt)
+            reason = "interrupted by user" if interrupted else str(error).strip() or type(error).__name__
+            # A deliberate interrupt, including a restart, must exit without waiting for a person.
+            session = None if interrupted else stop_session_command(folder, commands)
             if args.email:
-                reason = (
-                    "interrupted by user" if isinstance(error, KeyboardInterrupt)
-                    else str(error).strip() or type(error).__name__
+                note = "" if session is None else (
+                    f"A Claude Code Remote Control session named {stop_session_name(folder)!r} "
+                    f"is starting on {socket.gethostname()}. Open it at https://claude.ai/code "
+                    "or in the Claude app to ask what happened."
                 )
                 try:
-                    send_failure_email(args.email, folder, reason, mode)
+                    send_failure_email(args.email, folder, reason, mode, note=note)
                     print(f"Failure email sent to {args.email}.")
                 except Exception as notification_error:
                     print(
                         f"agent-run: could not send failure email: "
                         f"{notification_error}", file=sys.stderr,
                     )
+            if session is not None:
+                print(f"agent-run: {reason}", file=sys.stderr)
+                start_stop_session(session, folder, reason, argv)
             raise
         if args.email:
             send_completion_email(args.email, folder, mode)

@@ -19,6 +19,9 @@
   "monitor": [
     "claude", "-p", "--model", "claude-sonnet-5-5"
   ],
+  "stop_session": [
+    "claude", "--model", "claude-opus-5-5"
+  ],
   "investigation_prompt": [
     "You are the RESEARCHER investigating the project brief.",
     "{{task_instruction}}",

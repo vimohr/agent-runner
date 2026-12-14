@@ -568,7 +568,10 @@ ask it to resume, it starts the runner again in a new window of the same
 `screen` session, so the run outlives the conversation.
 
 The session needs a terminal, which a run started with `agent-run --ssh` has,
-and a Claude Code login with access to Remote Control on the host. A run
+and a Claude Code login with access to Remote Control on the host. Claude Code
+must also trust the project folder, because its trust dialog can only be
+answered in the terminal: run `claude` in the folder once, accept, and exit.
+The runner warns at startup when the folder is not trusted. A run
 interrupted with Ctrl-C or a signal exits without a session. The runner
 releases the project lock first, so `agent-run --ssh` can resume the run while
 the session is open. Exit the session to end the runner. With `--email`, the

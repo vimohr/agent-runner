@@ -3,6 +3,7 @@
 import argparse
 from email.message import EmailMessage
 from email.utils import parseaddr
+import json
 import math
 import os
 from pathlib import Path
@@ -251,6 +252,30 @@ def start_stop_session(
         print(f"agent-run: the stop session exited with code {returncode}.", file=sys.stderr)
 
 
+def claude_trusts(folder: Path) -> Optional[bool]:
+    """Whether Claude Code has trusted ``folder``, or None if its settings are unreadable."""
+    settings = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json"
+    try:
+        data = json.loads(settings.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return None
+    projects = data.get("projects") if isinstance(data, dict) else None
+    entry = projects.get(str(folder)) if isinstance(projects, dict) else None
+    return isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True
+
+
+def warn_if_untrusted(folder: Path) -> None:
+    # Remote Control cannot start before someone answers the trust dialog in the terminal.
+    if claude_trusts(folder) is False:
+        print(
+            f"agent-run: Claude Code has not trusted {folder}, so a stop session would wait "
+            "at its trust dialog. Run `claude` in the folder once, accept, and exit.",
+            file=sys.stderr,
+        )
+
+
 def stop_session_command(folder: Path, commands: AgentCommands) -> Optional[tuple[str, ...]]:
     """The configured stop session, read again because the settings may have changed."""
     try:
@@ -265,6 +290,7 @@ def stop_session_command(folder: Path, commands: AgentCommands) -> Optional[tupl
             "`claude --remote-control`.", file=sys.stderr,
         )
         return None
+    warn_if_untrusted(folder)
     return commands.stop_session
 
 
@@ -742,6 +768,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             print(f"Using agent configuration from {config_path}.")
         commands = load_agent_commands(folder)
+        if commands.stop_session is not None:
+            warn_if_untrusted(folder)
         if args.email:
             check_email_delivery()
         switch_to_agent_branch(folder)

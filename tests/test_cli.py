@@ -130,6 +130,7 @@ class AgentRunTests(unittest.TestCase):
                 patch.object(cli, "check_email_delivery"), \
                 patch.object(cli, "send_failure_email") as failed, \
                 patch.object(cli.editing, "interactive", return_value=interactive), \
+                patch.object(cli, "claude_trusts", return_value=True), \
                 patch.object(cli.subprocess, "Popen") as popen, \
                 patch.dict(cli.os.environ, {"STY": "123.proj"}), \
                 patch("sys.stdout", io.StringIO()), patch("sys.stderr", stderr):
@@ -176,6 +177,22 @@ class AgentRunTests(unittest.TestCase):
                     self.assertEqual(failed.call_args.kwargs["note"], "")
                     if not interactive:
                         self.assertIn("no terminal for the stop session", stderr)
+
+    def test_untrusted_folder_is_reported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home, folder = Path(temporary), Path(temporary) / "project"
+            with patch.dict(cli.os.environ, {"CLAUDE_CONFIG_DIR": str(home)}):
+                self.assertFalse(cli.claude_trusts(folder))
+                for trusted in (True, False):
+                    (home / ".claude.json").write_text(json.dumps(
+                        {"projects": {str(folder): {"hasTrustDialogAccepted": trusted}}},
+                    ))
+                    self.assertIs(cli.claude_trusts(folder), trusted)
+                    with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                        cli.warn_if_untrusted(folder)
+                    self.assertEqual("has not trusted" in stderr.getvalue(), not trusted)
+                (home / ".claude.json").write_text("{not json")
+                self.assertIsNone(cli.claude_trusts(folder))
 
     def test_stop_session_ignores_ctrl_c_and_reports_a_failed_start(self):
         with tempfile.TemporaryDirectory() as temporary:

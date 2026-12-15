@@ -597,6 +597,85 @@ class MonitorTests(unittest.TestCase):
                 )
 
 
+class ConclusionTests(unittest.TestCase):
+    def run_project(self, root, decisions, *, plans=None, paper_mode=False):
+        """Run the workflow with scripted supervisor decisions and plan states."""
+        (root / "TASK.md").write_text("Test whether transport helps.")
+        commands = AgentCommands(researcher=("author",), supervisor=("supervisor",),
+                                 reviewer=("referee",))
+        decisions, plans = iter(decisions), iter(plans or [])
+        prompts, self.feedback_seen = [], []
+
+        def fake_run(command, *, label, terminal_label, timeout=None):
+            prompts.append((label, command[-1]))
+            if label.startswith("researcher") and (root / "feedback.md").exists():
+                self.feedback_seen.append((root / "feedback.md").read_text())
+            if label == "researcher (investigation)":
+                (root / "research.md").write_text("Findings.\n\n## Contribution\nNone.\n")
+            elif label.startswith("researcher"):
+                (root / "paper.pdf").write_bytes(b"%PDF-1.4\n" + b"x" * 1000)
+            else:
+                if label == "supervisor (investigation)":
+                    (root / "plan.md").write_text(next(plans, "- [x] Benchmark\n"))
+                report = "reviewer-feedback.md" if label == "reviewer" else "feedback.md"
+                (root / report).write_text(
+                    "Transport matches a wide random walk at equal cost.\n\n"
+                    f"STATUS: {next(decisions)}\n"
+                )
+            return ""
+
+        with patch.object(orchestrator, "run", side_effect=fake_run), \
+                patch.object(orchestrator, "commit_researcher_changes") as commit, \
+                patch("sys.stdout", new_callable=io.StringIO):
+            outcome = orchestrator.main(root, commands, paper_mode=paper_mode)
+        return outcome, prompts, commit
+
+    def test_supervisor_ends_the_project_without_a_paper(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            outcome, prompts, commit = self.run_project(root, ["STOP"])
+            self.assertEqual(outcome, "concluded")
+            self.assertEqual([label for label, _ in prompts],
+                             ["researcher (investigation)", "supervisor (investigation)"])
+            conclusion = (root / "conclusion.md").read_text()
+            self.assertTrue(conclusion.startswith("# Conclusion\n"))
+            self.assertIn("Transport matches a wide random walk", conclusion)
+            self.assertNotIn("STATUS", conclusion)
+            commit.assert_called_with(1, message="Supervisor: conclude without a paper")
+            self.assertFalse((root / ".agent-run/workflow.json").exists())
+            snapshot = embedded_snapshot(root / ".agent-run/dashboard.html")
+            self.assertEqual(snapshot["events"][-1]["status"], "Concluded")
+            researcher, supervisor = (prompt for _, prompt in prompts)
+            self.assertIn("section titled Contribution in research.md", researcher)
+            self.assertIn("end the project with STATUS: STOP instead of WRITE", supervisor)
+            self.assertIn("does not justify a paper", supervisor)
+
+    def test_stop_with_open_plan_items_continues_the_research(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            outcome, prompts, _ = self.run_project(
+                root, ["STOP", "STOP"], plans=["- [x] Benchmark\n- [ ] Scale up\n"],
+            )
+            self.assertEqual(outcome, "concluded")
+            self.assertEqual(
+                [label for label, _ in prompts].count("researcher (investigation)"), 2,
+            )
+            self.assertIn("STOP was not accepted because plan.md still has open items: Scale up",
+                          self.feedback_seen[0])
+
+    def test_manuscript_supervisor_can_stop_in_research_mode_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            outcome, prompts, _ = self.run_project(root, ["WRITE", "STOP"])
+            self.assertEqual(outcome, "concluded")
+            self.assertEqual(prompts[-1][0], "supervisor")
+            self.assertIn("end the project with STATUS: STOP instead of sending", prompts[-1][1])
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaisesRegex(RuntimeError, "STATUS: READY, STATUS: REVISE$"):
+                self.run_project(root, ["STOP"], paper_mode=True)
+
+
 class BackgroundJobTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

@@ -25,7 +25,7 @@ SETTINGS_PATH = ".config/agent-run/settings.json"
 STALE_SECONDS = 30 * 60
 # Statuses the runner writes when it exits. Any other status, such as
 # "Waiting for jobs", belongs to a live run.
-FINAL_STATUSES = frozenset({"Accepted", "Interrupted", "Stopped"})
+FINAL_STATUSES = frozenset({"Accepted", "Concluded", "Interrupted", "Stopped"})
 
 # Expands a leading "~/" remotely, then prints the installed runner version,
 # whether the runner has used the folder before, and the absolute path.

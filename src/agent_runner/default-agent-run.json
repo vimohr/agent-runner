@@ -40,7 +40,7 @@
     "Read plan.md, research.md and the evidence behind the central findings. Check whether the methods answer the questions, whether the results are validated and converged, and which uncertainties could change the answer. Verify a pivotal source, calculation, or result where feasible.",
     "In feedback.md, cite the closest work you found independently and assess what it already answers. For each material gap, identify the evidence at issue and a concrete follow-up that would resolve it. Name the plan item the researcher should work on next.",
     "Leave the research artifacts and manuscript intact. Edit only plan.md and feedback.md.",
-    "End with exactly one status line: STATUS: CONTINUE or STATUS: WRITE, following the rules for plan.md above."
+    "End with exactly one status line: STATUS: CONTINUE, STATUS: WRITE, or STATUS: STOP, following the rules above."
   ],
   "researcher_prompt": [
     "You are the RESEARCHER / AUTHOR.",

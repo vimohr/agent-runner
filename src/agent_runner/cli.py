@@ -193,6 +193,20 @@ def send_failure_email(
     )
 
 
+def send_conclusion_email(recipient: str, folder: Path, mode: str = "research") -> None:
+    conclusion = folder / orchestrator.CONCLUSION_FILENAME
+    send_notification_email(
+        recipient,
+        subject=f"agent-run {mode} concluded without a paper: {folder.name}",
+        body=(
+            "The supervisor ended the project because the results do not justify a paper.\n\n"
+            f"Project: {folder}\n"
+            f"Conclusion: {conclusion}\n\n"
+            + conclusion.read_text(encoding="utf-8")
+        ),
+    )
+
+
 def stop_session_name(folder: Path) -> str:
     return f"agent-run: {folder.name} stopped"
 
@@ -774,7 +788,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             check_email_delivery()
         switch_to_agent_branch(folder)
         try:
-            orchestrator.main(
+            outcome = orchestrator.main(
                 folder,
                 commands,
                 timeout_seconds=args.timeout,
@@ -808,8 +822,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 start_stop_session(session, folder, reason, argv)
             raise
         if args.email:
-            send_completion_email(args.email, folder, mode)
-            print(f"Completion email sent to {args.email}.")
+            if outcome == "concluded":
+                send_conclusion_email(args.email, folder, mode)
+                print(f"Conclusion email sent to {args.email}.")
+            else:
+                send_completion_email(args.email, folder, mode)
+                print(f"Completion email sent to {args.email}.")
     except ConfigurationError as error:
         print(setup_message(folder, error), file=sys.stderr)
         return 2

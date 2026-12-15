@@ -119,6 +119,29 @@ class AgentRunTests(unittest.TestCase):
                 "reader@example.com", folder.resolve(), "interrupted by user", "research", note="",
             )
 
+    def test_concluded_run_sends_the_conclusion_instead_of_a_paper(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "TASK.md").write_text("Write a paper")
+            self.write_config(folder)
+            with patch.object(cli, "switch_to_agent_branch"), \
+                    patch.object(cli.orchestrator, "main", return_value="concluded"), \
+                    patch.object(cli, "check_email_delivery"), \
+                    patch.object(cli, "send_completion_email") as complete, \
+                    patch.object(cli, "send_conclusion_email") as concluded, \
+                    patch.object(cli, "start_stop_session") as session, \
+                    patch("sys.stdout", io.StringIO()):
+                self.assertEqual(cli.main([str(folder), "--email=reader@example.com"]), 0)
+            complete.assert_not_called()
+            session.assert_not_called()
+            concluded.assert_called_once_with("reader@example.com", folder.resolve(), "research")
+            (folder / "conclusion.md").write_text("# Conclusion\n\nNo advantage at equal cost.\n")
+            with patch.object(cli, "send_notification_email") as send:
+                cli.send_conclusion_email("reader@example.com", folder)
+            self.assertEqual(send.call_args.kwargs["subject"],
+                             f"agent-run research concluded without a paper: {folder.name}")
+            self.assertIn("No advantage at equal cost.", send.call_args.kwargs["body"])
+
     def run_failing(self, folder, error, *, interactive=True, stop_session=("claude", "--model", "m")):
         settings = json.loads((folder / "agent-run.json").read_text())
         if stop_session is not None:

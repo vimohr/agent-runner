@@ -119,6 +119,46 @@ PLAN_INSTRUCTION = (
     "results. These rules take precedence over conflicting instructions below."
 )
 
+CONCLUSION_FILENAME = "conclusion.md"
+
+NOVELTY_RULE = (
+    "A paper is justified only if the results add something new and useful to the "
+    "closest prior work: a method that does better than established ones on a measure "
+    "the field cares about, a new physical or numerical result, or a negative result "
+    "that settles a question the field is actively asking. A method that proves no "
+    "better than established alternatives, or a negative result that prior work or "
+    "simple reasoning already anticipates, does not justify a paper, however careful "
+    "the work. If the brief explicitly asks for a paper in that case, follow the brief."
+)
+
+CONTRIBUTION_INSTRUCTION = (
+    "Keep a short section titled Contribution in research.md. State what the results "
+    "so far add to the closest prior work, and whether that justifies a paper under "
+    "this rule: " + NOVELTY_RULE
+)
+
+CONCLUSION_REQUIREMENTS = (
+    "With STOP, feedback.md becomes the project's conclusion for the person who wrote "
+    "the brief: give the main findings with their evidence, the closest prior work, "
+    "why the results do not justify a paper, and what would change that."
+)
+
+STOP_INSTRUCTION = (
+    "Before deciding WRITE, judge the researcher's Contribution section in research.md, "
+    "checked against your own literature search, by this rule: " + NOVELTY_RULE + "\n"
+    "If the research questions are answered, or further progress is not realistic, and "
+    "the results do not justify a paper, end the project with STATUS: STOP instead of "
+    "WRITE. Like WRITE, STOP requires every plan item to be done or marked not "
+    "achievable. " + CONCLUSION_REQUIREMENTS + " This rule takes precedence over "
+    "conflicting instructions below."
+)
+
+MANUSCRIPT_STOP_INSTRUCTION = (
+    "Judge whether the results justify a paper. " + NOVELTY_RULE + " If they do not, "
+    "end the project with STATUS: STOP instead of sending a paper to the referee. "
+    + CONCLUSION_REQUIREMENTS + "\n"
+)
+
 OUTLINE_FILENAME = "outline.md"
 
 RESEARCH_DONE_INSTRUCTION = (
@@ -491,7 +531,9 @@ def validate_pdf() -> None:
         raise RuntimeError(f"{pdf_path} appears invalid or empty")
 
 
-def commit_researcher_changes(iteration: int, *, investigating: bool = False) -> None:
+def commit_researcher_changes(
+    iteration: int, *, investigating: bool = False, message: Optional[str] = None,
+) -> None:
     """Commit project changes while keeping runner and reviewer files out.
 
     Background jobs keep writing into the project during the commit, and git
@@ -500,7 +542,7 @@ def commit_researcher_changes(iteration: int, *, investigating: bool = False) ->
     """
     for attempt in range(1, COMMIT_ATTEMPTS + 1):
         try:
-            _commit_researcher_changes_once(investigating)
+            _commit_researcher_changes_once(investigating, message)
             return
         except subprocess.CalledProcessError as error:
             if attempt == COMMIT_ATTEMPTS:
@@ -513,7 +555,7 @@ def commit_researcher_changes(iteration: int, *, investigating: bool = False) ->
             time.sleep(delay)
 
 
-def _commit_researcher_changes_once(investigating: bool) -> None:
+def _commit_researcher_changes_once(investigating: bool, message: Optional[str] = None) -> None:
     def researcher_paths(*git_args: str) -> list[str]:
         result = subprocess.run(
             ["git", *git_args], cwd=ROOT, check=True, capture_output=True,
@@ -547,7 +589,22 @@ def _commit_researcher_changes_once(investigating: bool) -> None:
         return
 
     subject = "update investigation" if investigating else "update paper"
-    git_with_paths("commit", "--only", "-m", f"Researcher: {subject}", paths=staged_paths)
+    git_with_paths(
+        "commit", "--only", "-m", message or f"Researcher: {subject}", paths=staged_paths,
+    )
+
+
+def write_conclusion(iteration: int) -> Path:
+    """Keep the supervisor's STOP report as the project's committed conclusion."""
+    report = FEEDBACK.read_text(encoding="utf-8").strip().splitlines()[:-1]
+    path = ROOT / CONCLUSION_FILENAME
+    path.write_text(
+        "# Conclusion\n\nThe supervisor ended the project without a paper because the "
+        "results do not justify one.\n\n" + "\n".join(report).strip() + "\n",
+        encoding="utf-8",
+    )
+    commit_researcher_changes(iteration, message="Supervisor: conclude without a paper")
+    return path
 
 
 def recover_status(path: Path, lines: list[str], output: Optional[str], statuses: set[str]) -> list[str]:
@@ -715,7 +772,7 @@ that apply to your current phase of work."""
         raise RuntimeError("Agent commands have not been configured")
 
     if investigating:
-        guidance = [RESEARCH_PACE_INSTRUCTION]
+        guidance = [RESEARCH_PACE_INSTRUCTION, CONTRIBUTION_INSTRUCTION]
     else:
         guidance = [WRITING_STANDARDS, AUTHORSHIP_INSTRUCTION]
         if editing:
@@ -751,7 +808,7 @@ def run_supervisor(iteration: int, *, investigating: bool = False, paper_mode: b
         if REVIEWER_FEEDBACK.exists() else ""
     )
     if investigating:
-        guidance = [PLAN_INSTRUCTION]
+        guidance = [PLAN_INSTRUCTION, STOP_INSTRUCTION]
     else:
         guidance = [MANUSCRIPT_REVIEW_INSTRUCTION, AUTHORSHIP_INSTRUCTION]
         if not paper_mode:
@@ -769,6 +826,7 @@ def run_supervisor(iteration: int, *, investigating: bool = False, paper_mode: b
                 "An additional decision is available for this task. If a scientific "
                 "gap requires further investigation, specify the work in feedback.md "
                 "and end with STATUS: RESEARCH. Use REVISE for manuscript changes.\n"
+                + MANUSCRIPT_STOP_INSTRUCTION
             )
         prompt += (
             f"After {COMMANDS.max_revision_rounds} consecutive REVISE decisions the "
@@ -1014,9 +1072,13 @@ def advance(step: str, iteration: int, progress: Progress, *, paper_mode: bool) 
         validate_research()
         FEEDBACK.unlink(missing_ok=True)
         output = run_supervisor(iteration, investigating=True)
-        decision = validate_decision(FEEDBACK, "Supervisor", {"CONTINUE", "WRITE"}, output)
+        decision = validate_decision(
+            FEEDBACK, "Supervisor", {"CONTINUE", "WRITE", "STOP"}, output,
+        )
         print(f"Research supervisor: {decision}")
         open_items = open_plan_items()
+        if decision == "STOP" and (open_items == [] or research_budget_used(progress)):
+            return "concluded"
         if decision == "WRITE" and open_items == []:
             return "write"
         if research_budget_used(progress):
@@ -1026,13 +1088,13 @@ def advance(step: str, iteration: int, progress: Progress, *, paper_mode: bool) 
                 f"of {PLAN_FILENAME} as limitations and outlook."
             )
             return "write"
-        if decision == "WRITE":
+        if decision in ("WRITE", "STOP"):
             reason = (
                 f"{PLAN_FILENAME} has no checklist" if open_items is None
                 else f"{PLAN_FILENAME} still has open items: " + "; ".join(open_items[:5])
             )
             add_runner_note(
-                f"WRITE was not accepted because {reason}. Research continues. "
+                f"{decision} was not accepted because {reason}. Research continues. "
                 "The supervisor must complete the items or mark them not achievable."
             )
         return "investigate"
@@ -1056,9 +1118,13 @@ def advance(step: str, iteration: int, progress: Progress, *, paper_mode: bool) 
     FEEDBACK.unlink(missing_ok=True)
     if step == "supervise":
         output = run_supervisor(iteration, paper_mode=paper_mode)
-        statuses = {"READY", "REVISE"} if paper_mode else {"READY", "REVISE", "RESEARCH"}
+        statuses = (
+            {"READY", "REVISE"} if paper_mode else {"READY", "REVISE", "RESEARCH", "STOP"}
+        )
         decision = validate_decision(FEEDBACK, "Supervisor", statuses, output)
         print(f"Manuscript supervisor: {decision}")
+        if decision == "STOP":
+            return "concluded"
         if decision == "READY":
             progress.revisions = 0
             return "edit"
@@ -1122,7 +1188,9 @@ def main(
     paper_mode: bool = False,
     status_gist: Optional[str] = None,
     status_log_tail: bool = False,
-) -> None:
+) -> str:
+    """Run the workflow until the referee accepts ("accepted") or the supervisor
+    ends the project without a paper ("concluded")."""
     global ROOT, PAPER, FEEDBACK, REVIEWER_FEEDBACK, COMMANDS
     global AGENT_TIMEOUT_SECONDS, HEARTBEAT_SECONDS, STREAM_AGENT_OUTPUT, DASHBOARD
 
@@ -1171,7 +1239,13 @@ def main(
                     checkpoint.unlink()
                     dashboard.update(step, iteration, "Accepted")
                     print("\nReviewer accepted the paper.")
-                    return
+                    return "accepted"
+                if next_step == "concluded":
+                    path = write_conclusion(iteration)
+                    checkpoint.unlink()
+                    dashboard.update(step, iteration, "Concluded")
+                    print(f"\nThe supervisor ended the project without a paper. See {path.name}.")
+                    return "concluded"
                 finished_step, finished_round = step, iteration
                 if next_step in ("investigate", "write"):
                     iteration += 1

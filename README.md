@@ -73,14 +73,35 @@ exist, `TASK.md` takes precedence.
 
 | Stage | Work and handoff | Decision |
 | --- | --- | --- |
-| Investigation | The supervisor keeps the research plan in `plan.md`. The researcher works through it one step per turn and records methods, findings, limitations, and links to supporting evidence in `research.md`. The supervisor checks that evidence and writes `feedback.md`. | `CONTINUE` names the next plan item. `WRITE` is accepted only when every plan item is done or marked not achievable. |
-| Manuscript | The researcher first writes `outline.md`, then writes or revises the editable paper and generates the PDF. The supervisor checks the draft against the evidence and for clarity. After `READY`, one editing turn tightens the text without changing the science. | `REVISE` returns to drafting. In research mode, `RESEARCH` reopens the investigation. `READY` leads to the editing turn and then independent review. |
+| Investigation | The supervisor keeps the research plan in `plan.md`. The researcher works through it one step per turn and records methods, findings, limitations, and links to supporting evidence in `research.md`. The supervisor checks that evidence and writes `feedback.md`. | `CONTINUE` names the next plan item. `WRITE` is accepted only when every plan item is done or marked not achievable. `STOP` ends the project without a paper, under the same condition, when the results do not justify one. |
+| Manuscript | The researcher first writes `outline.md`, then writes or revises the editable paper and generates the PDF. The supervisor checks the draft against the evidence and for clarity. After `READY`, one editing turn tightens the text without changing the science. | `REVISE` returns to drafting. In research mode, `RESEARCH` reopens the investigation and `STOP` ends the project without a paper. `READY` leads to the editing turn and then independent review. |
 | Independent review | The referee reads the draft, can inspect the evidence, and writes `reviewer-feedback.md`. | `REVISE` and `REJECT` return to the author and supervisor. `ACCEPT` completes the run. |
 
 Each decision is the final line of the corresponding report, for example
 `STATUS: WRITE`. Each turn launches the configured command in a new process.
 The default commands start fresh conversations. The brief, research record,
 artifacts, draft, and current feedback carry context across turns.
+
+### Ending a project without a paper
+
+A careful investigation can show that its results do not justify a paper. The
+runner holds the agents to this rule: a paper needs a method that does better
+than established ones on a measure the field cares about, a new physical or
+numerical result, or a negative result that settles a question the field is
+actively asking. A method that proves no better than established alternatives,
+or a negative result that prior work already anticipates, does not count,
+unless the brief explicitly asks for a paper in that case. The researcher keeps
+a Contribution section in `research.md` that assesses the results against this
+rule. The supervisor checks it against its own literature search and decides
+`STOP` instead of `WRITE`, or during writing instead of sending the draft to the
+referee.
+
+After `STOP`, the runner writes the supervisor's report to `conclusion.md`:
+the main findings with their evidence, the closest prior work, why the results
+do not justify a paper, and what would change that. It commits the file and
+ends the run with the status **Concluded**, without referee rounds. With
+`--email`, you receive the conclusion. To continue the research anyway, edit
+the brief and rerun `agent-run`.
 
 ### Check the brief before starting
 
@@ -264,8 +285,8 @@ Without `--status-gist`, the command then takes the pool Gist that already
 belongs to the project: its description is `agent-run status: HOST:/folder`, or,
 for a Gist without such a description, its feed shows the project's folder name.
 Otherwise it takes a free Gist and sets its description to the project. A Gist
-is free once its run has ended (last status `Accepted`, `Interrupted`, or
-`Stopped`) or its last update is more than 30 minutes old (or three heartbeat
+is free once its run has ended (last status `Accepted`, `Concluded`,
+`Interrupted`, or `Stopped`) or its last update is more than 30 minutes old (or three heartbeat
 intervals, if longer). A run that is waiting for background jobs therefore
 keeps its Gist, and the Gist of a killed run becomes available again. If every
 pool Gist is busy, the command names the projects holding them, creates a Gist
@@ -579,8 +600,9 @@ failure email names the session.
 
 ## Email notifications
 
-To receive an email when the external reviewer accepts the paper or the running
-loop stops with an error:
+To receive an email when the external reviewer accepts the paper, the
+supervisor ends the project without a paper, or the running loop stops with an
+error:
 
 ```sh
 agent-run . --email="you@example.com"

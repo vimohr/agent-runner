@@ -36,6 +36,10 @@ JOBS_FILENAME = "jobs.json"
 # A recorded job that outlives this is reported to the researcher instead.
 MAX_JOB_WAIT_SECONDS = 72 * 3600
 JOB_POLL_SECONDS = 60
+# Allows for coarse process start times and for the clock of the filesystem
+# that holds jobs.json when deciding whether a PID was reused.
+PID_REUSE_MARGIN_SECONDS = 60
+PROC = Path("/proc")
 # Waits of 2, 4, 8 and 16 seconds between commit attempts.
 COMMIT_ATTEMPTS = 5
 COMMIT_RETRY_SECONDS = 2.0
@@ -988,13 +992,41 @@ def open_plan_items() -> Optional[list[str]]:
 
 
 def _job_alive(pid: int) -> bool:
+    """Whether pid is a running process of this user.
+
+    The researcher starts its jobs as the runner's user, so a process of another
+    user holds the PID of a job that has ended.
+    """
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         return False
-    except PermissionError:
-        return True
     return True
+
+
+def _process_start_time(pid: int, proc: Path = PROC) -> Optional[float]:
+    """When pid started, in seconds since the epoch, or None where /proc cannot tell."""
+    try:
+        stat = (proc / str(pid) / "stat").read_bytes()
+        system = (proc / "stat").read_text(encoding="ascii")
+    except OSError:
+        return None
+    boot = next((line.split()[1] for line in system.splitlines() if line.startswith("btime ")), None)
+    if boot is None:
+        return None
+    # The command name in parentheses may contain spaces; the start time is field 22.
+    ticks = int(stat.rpartition(b")")[2].split()[19])
+    return int(boot) + ticks / os.sysconf("SC_CLK_TCK")
+
+
+def _pid_reused(pid: int, recorded_at: float) -> bool:
+    """Whether pid belongs to a process that started after jobs.json was written.
+
+    A recorded job started before it was recorded, so such a process took over
+    the PID of a job that ended, for example in a reboot.
+    """
+    started = _process_start_time(pid)
+    return started is not None and started > recorded_at + PID_REUSE_MARGIN_SECONDS
 
 
 def pending_jobs() -> list[dict]:
@@ -1003,6 +1035,7 @@ def pending_jobs() -> list[dict]:
     if not path.is_file():
         return []
     try:
+        recorded_at = path.stat().st_mtime
         jobs = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         # An agent wrote it; a malformed file must not end a long run.
@@ -1015,6 +1048,7 @@ def pending_jobs() -> list[dict]:
         job for job in jobs
         if isinstance(job, dict) and job.get("wait", True) is not False
         and type(job.get("pid")) is int and job["pid"] > 1 and _job_alive(job["pid"])
+        and not _pid_reused(job["pid"], recorded_at)
     ]
 
 

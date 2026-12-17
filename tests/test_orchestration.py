@@ -698,6 +698,35 @@ class BackgroundJobTests(unittest.TestCase):
         with patch.object(orchestrator, "_job_alive", side_effect=lambda pid: pid != 103):
             self.assertEqual([job["pid"] for job in orchestrator.pending_jobs()], [101])
 
+    def test_reused_pid_is_not_pending(self):
+        self.write_jobs([{"pid": os.getpid(), "description": "scan L=8"}])
+        recorded_at = (self.root / "jobs.json").stat().st_mtime
+        for started, pending in [(recorded_at - 5, True), (None, True),
+                                 (recorded_at + 3600, False)]:
+            with self.subTest(started=started), \
+                    patch.object(orchestrator, "_process_start_time", return_value=started):
+                self.assertEqual(bool(orchestrator.pending_jobs()), pending)
+
+    def test_process_of_another_user_is_not_a_job(self):
+        self.assertTrue(orchestrator._job_alive(os.getpid()))
+        with patch.object(orchestrator.os, "kill", side_effect=PermissionError):
+            self.assertFalse(orchestrator._job_alive(4242))
+        with patch.object(orchestrator.os, "kill", side_effect=ProcessLookupError):
+            self.assertFalse(orchestrator._job_alive(4242))
+
+    def test_process_start_time_is_read_from_proc(self):
+        proc = self.root / "proc"
+        (proc / "4242").mkdir(parents=True)
+        (proc / "stat").write_text("cpu  1 2 3\nbtime 1765000000\nprocesses 9\n")
+        fields = ["S", *["0"] * 18, "123456", *["0"] * 30]
+        (proc / "4242" / "stat").write_text("4242 (python -Bu (x) y) " + " ".join(fields) + "\n")
+        self.assertAlmostEqual(
+            orchestrator._process_start_time(4242, proc),
+            1765000000 + 123456 / os.sysconf("SC_CLK_TCK"),
+        )
+        self.assertIsNone(orchestrator._process_start_time(4243, proc))
+        self.assertIsNone(orchestrator._process_start_time(4242, self.root / "missing"))
+
     def test_malformed_jobs_file_is_reported_not_fatal(self):
         (self.root / "jobs.json").write_text("{not json")
         with patch("sys.stderr", new_callable=io.StringIO) as stderr:

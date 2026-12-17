@@ -162,7 +162,10 @@ journal.
 
   Before the next researcher turn the runner waits, without starting agents,
   until every job marked `"wait": true` has exited. The dashboard shows
-  "Waiting for jobs" meanwhile. A wait ends after 72 hours.
+  "Waiting for jobs" meanwhile. A wait ends after 72 hours. A recorded PID
+  that now belongs to another user, or to a process that started after
+  `jobs.json` was written, counts as an ended job. After a reboot the runner
+  therefore does not wait on an unrelated process that reuses the PID.
 - **Budgets.** Each phase has its own budget in `agent-run.json`:
 
   | Setting | Default | When it is reached |
